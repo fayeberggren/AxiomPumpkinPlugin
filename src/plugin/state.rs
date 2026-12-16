@@ -1,0 +1,445 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use pumpkin_plugin_api::{
+    GameRule, GameRuleValue, Player, World,
+    host::permission::PermissionLevel,
+    host::uuid::Uuid as WitUuid,
+    host::world::{get_block_state_count, resolve_block_state},
+};
+
+use crate::annotations::WorldAnnotations;
+use crate::blueprints::{BlueprintHeader, encode_s2c_blueprint_manifest, read_bp_manifest_entry};
+use crate::config::{AxiomConfig, CompiledConfig};
+use crate::permissions::{AxiomPermission, RestrictionSnapshot, build_restriction_snapshot};
+use crate::protocol::{
+    BufWriter, MAX_HEIGHTMAP_BYTES, Uuid, c2s,
+    packets::{
+        WorldPropertyCategorySpec, WorldPropertySpec, WorldPropertyWidget,
+        encode_s2c_add_server_heightmap, encode_s2c_empty_varint,
+        encode_s2c_register_world_properties, encode_s2c_restrictions,
+    },
+    s2c,
+};
+use crate::rate_limit::DispatchRateLimiter;
+use crate::tunnel::TunnelAssembler;
+
+pub fn wit_to_uuid(id: WitUuid) -> Uuid {
+    Uuid::from_u64_pair(id.high, id.low)
+}
+
+pub fn uuid_to_wit(id: Uuid) -> WitUuid {
+    let (high, low) = id.to_u64_pair();
+    WitUuid { high, low }
+}
+
+/// Per-player Axiom session state.
+#[derive(Debug)]
+pub struct PlayerSession {
+    pub pending_handshake_id: Option<i64>,
+    pub handshake_rejected: bool,
+    pub active: bool,
+    pub sent_no_permission_goodbye: bool,
+    pub tunnel: TunnelAssembler,
+    pub rate_limiter: DispatchRateLimiter,
+    pub last_restrictions: Option<RestrictionSnapshot>,
+    pub no_physical_trigger: bool,
+}
+
+impl PlayerSession {
+    pub fn new(rate_limit: i32) -> Self {
+        Self {
+            pending_handshake_id: None,
+            handshake_rejected: false,
+            active: false,
+            sent_no_permission_goodbye: false,
+            tunnel: TunnelAssembler::new(),
+            rate_limiter: DispatchRateLimiter::new(rate_limit),
+            last_restrictions: None,
+            no_physical_trigger: false,
+        }
+    }
+}
+
+/// Shared mutable plugin state protected by a short-lived `Mutex` (never held across `.await`).
+pub struct PluginState {
+    pub config: CompiledConfig,
+    pub data_folder: PathBuf,
+    pub sessions: HashMap<Uuid, PlayerSession>,
+    pub annotations: HashMap<String, WorldAnnotations>,
+    pub void_air_state_id: u32,
+    pub structure_void_state_id: u32,
+    pub max_block_state_id: usize,
+}
+
+impl PluginState {
+    pub fn init(data_folder: PathBuf) -> Self {
+        let config = load_or_create_config(&data_folder);
+        let void_air_state_id = resolve_block_state("void_air", &[])
+            .or_else(|| resolve_block_state("minecraft:void_air", &[]))
+            .map(u32::from)
+            .unwrap_or(0);
+        let structure_void_state_id = resolve_block_state("structure_void", &[])
+            .or_else(|| resolve_block_state("minecraft:structure_void", &[]))
+            .map(u32::from)
+            .unwrap_or(void_air_state_id);
+        let max_block_state_id = (get_block_state_count() as usize).max(1);
+
+        Self {
+            config,
+            data_folder,
+            sessions: HashMap::new(),
+            annotations: HashMap::new(),
+            void_air_state_id,
+            structure_void_state_id,
+            max_block_state_id,
+        }
+    }
+
+    pub fn supported_serverbound_channels(&self) -> Vec<&'static str> {
+        let mut channels = vec![
+            c2s::TUNNEL,
+            c2s::HELLO,
+            c2s::SET_GAMEMODE,
+            c2s::SET_FLY_SPEED,
+            c2s::TELEPORT,
+            c2s::SET_WORLD_TIME,
+            c2s::SET_NO_PHYSICAL_TRIGGER,
+            c2s::SET_WORLD_PROPERTY,
+            c2s::REQUEST_CHUNK_DATA,
+            c2s::REQUEST_ENTITY_DATA,
+            c2s::SPAWN_ENTITY,
+            c2s::MANIPULATE_ENTITY,
+            c2s::DELETE_ENTITY,
+            c2s::MARKER_NBT_REQUEST,
+            c2s::SET_BLOCK,
+            c2s::SET_BUFFER,
+            c2s::TICK_BLOCKS,
+        ];
+        if self.config.raw.blueprint_sharing {
+            channels.push(c2s::UPLOAD_BLUEPRINT);
+            channels.push(c2s::REQUEST_BLUEPRINT);
+        }
+        if self.config.raw.allow_annotations {
+            channels.push(c2s::ANNOTATION_UPDATE);
+        }
+        channels
+    }
+
+    pub fn get_or_load_annotations(&mut self, world_name: &str) -> &mut WorldAnnotations {
+        if !self.annotations.contains_key(world_name) {
+            let loaded = load_world_annotations(&self.data_folder, world_name);
+            self.annotations.insert(world_name.to_owned(), loaded);
+        }
+        self.annotations
+            .get_mut(world_name)
+            .expect("annotation entry just inserted")
+    }
+
+    pub fn save_world_annotations(&self, world_name: &str) {
+        if let Some(store) = self.annotations.get(world_name) {
+            save_world_annotations(&self.data_folder, world_name, store);
+        }
+    }
+}
+
+pub fn load_or_create_config(data_folder: &Path) -> CompiledConfig {
+    let config_path = data_folder.join("config.toml");
+    if let Ok(content) = fs::read_to_string(&config_path) {
+        match CompiledConfig::from_toml(&content) {
+            Ok(cfg) => return cfg,
+            Err(err) => {
+                tracing::warn!(
+                    "Failed to parse {}: {err}; falling back to defaults",
+                    config_path.display()
+                );
+            }
+        }
+    }
+    let compiled = CompiledConfig::compile(AxiomConfig::default());
+    let _ = fs::create_dir_all(data_folder);
+    if let Ok(rendered) = compiled.to_toml_pretty()
+        && let Err(err) = fs::write(&config_path, rendered)
+    {
+        tracing::warn!("Could not write default {}: {err}", config_path.display());
+    }
+    compiled
+}
+
+fn annotations_file_path(data_folder: &Path, world_name: &str) -> PathBuf {
+    let safe: String = world_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    data_folder.join("annotations").join(format!("{safe}.bin"))
+}
+
+fn load_world_annotations(data_folder: &Path, world_name: &str) -> WorldAnnotations {
+    let path = annotations_file_path(data_folder, world_name);
+    let Ok(bytes) = fs::read(&path) else {
+        return WorldAnnotations::new();
+    };
+    match WorldAnnotations::load_bytes(&bytes) {
+        Ok(store) => store,
+        Err(err) => {
+            tracing::warn!("Failed to load annotations from {}: {err}", path.display());
+            WorldAnnotations::new()
+        }
+    }
+}
+
+fn save_world_annotations(data_folder: &Path, world_name: &str, store: &WorldAnnotations) {
+    let path = annotations_file_path(data_folder, world_name);
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Err(err) = fs::write(&path, store.save_bytes()) {
+        tracing::warn!("Failed to save annotations to {}: {err}", path.display());
+    }
+}
+
+/// Sends an S2C custom payload to a Java player (no-op for Bedrock players).
+pub async fn send_payload(player: &Player, channel: &str, data: Vec<u8>) {
+    if let Some(java) = player.as_java() {
+        java.send_custom_payload(channel.to_owned(), data).await;
+    }
+}
+
+/// Checks whether a player is treated as an operator for Axiom permissions (OP level >= 2).
+pub fn is_player_op(player: &Player) -> bool {
+    !matches!(
+        player.get_permission_level(),
+        PermissionLevel::Zero | PermissionLevel::One
+    )
+}
+
+/// Evaluates whether a player has a given [`AxiomPermission`] via Pumpkin's permission system.
+///
+/// Checks explicit attachments on both the plugin-namespaced node (`axiom-pumpkin-plugin:<node>`)
+/// and bare `<node>` up the parent chain, then delegates to `player.has_permission` so external
+/// permission-plugin hooks (`PlayerPermissionCheckEvent`) and OP defaults are both respected.
+///
+/// Time complexity: O(d) in permission hierarchy depth `d <= 4`.
+pub async fn player_has_axiom_perm(player: &Player, perm: AxiomPermission) -> bool {
+    let mut cur = Some(perm);
+    while let Some(p) = cur {
+        let namespaced = p.pumpkin_node();
+        if let Some(explicit) = player
+            .has_permission_set(&namespaced)
+            .or_else(|| player.has_permission_set(p.node()))
+        {
+            return explicit;
+        }
+        cur = p.parent();
+    }
+    let all_ns = AxiomPermission::All.pumpkin_node();
+    if let Some(all) = player
+        .has_permission_set(&all_ns)
+        .or_else(|| player.has_permission_set(AxiomPermission::All.node()))
+    {
+        return all;
+    }
+    player.has_permission(perm.pumpkin_node()).await
+}
+
+/// Computes the player's current [`RestrictionSnapshot`] from explicit permission overrides + OP.
+///
+/// Time complexity: O(P) in the number of Axiom permissions `P` (96).
+pub fn compute_player_restrictions(
+    player: &Player,
+    infinite_reach_limit: i32,
+) -> RestrictionSnapshot {
+    let mut explicit = HashMap::new();
+    for &perm in AxiomPermission::ALL_VARIANTS {
+        let namespaced = perm.pumpkin_node();
+        if let Some(val) = player
+            .has_permission_set(&namespaced)
+            .or_else(|| player.has_permission_set(perm.node()))
+        {
+            explicit.insert(perm, val);
+        }
+    }
+    build_restriction_snapshot(&explicit, is_player_op(player), infinite_reach_limit)
+}
+
+/// Builds the default Time + Weather world property categories for `world`.
+pub fn build_default_world_properties(world: &World) -> Vec<WorldPropertyCategorySpec> {
+    let pause_weather = match world.get_game_rule(GameRule::AdvanceWeather) {
+        GameRuleValue::Bool(advance) => !advance,
+        GameRuleValue::Int(v) => v == 0,
+    };
+
+    let mut zero_varint = BufWriter::with_capacity(1);
+    zero_varint.write_varint(0);
+    let zero_bytes = zero_varint.into_bytes();
+
+    vec![
+        WorldPropertyCategorySpec {
+            name: "axiom.editorui.window.world_properties.time".into(),
+            localize_name: true,
+            properties: vec![WorldPropertySpec {
+                id: "axiom:time".into(),
+                name: "axiom.editorui.window.world_properties.time".into(),
+                localize_name: true,
+                widget: WorldPropertyWidget::Time,
+                serialized_value: zero_bytes.clone(),
+            }],
+        },
+        WorldPropertyCategorySpec {
+            name: "axiom.editorui.window.world_properties.weather".into(),
+            localize_name: true,
+            properties: vec![
+                WorldPropertySpec {
+                    id: "axiom:pause_weather".into(),
+                    name: "axiom.editorui.window.world_properties.pause_weather".into(),
+                    localize_name: true,
+                    widget: WorldPropertyWidget::Checkbox,
+                    serialized_value: vec![u8::from(pause_weather)],
+                },
+                WorldPropertySpec {
+                    id: "axiom:weather_type".into(),
+                    name: "axiom.editorui.window.world_properties.clear_weather".into(),
+                    localize_name: true,
+                    widget: WorldPropertyWidget::ButtonArray {
+                        other_buttons: vec![
+                            "axiom.editorui.window.world_properties.rain_weather".into(),
+                            "axiom.editorui.window.world_properties.thunder_weather".into(),
+                        ],
+                    },
+                    serialized_value: zero_bytes,
+                },
+            ],
+        },
+    ]
+}
+
+/// Sends S2C `axiom:register_world_properties` for `world` (or clears if disabled).
+pub async fn send_world_properties(player: &Player, world: &World, enabled: bool) {
+    let payload = if enabled {
+        encode_s2c_register_world_properties(&build_default_world_properties(world))
+    } else {
+        encode_s2c_empty_varint()
+    };
+    send_payload(player, s2c::REGISTER_WORLD_PROPERTIES, payload).await;
+}
+
+/// Sends S2C `axiom:restrictions` for `snapshot`.
+pub async fn send_restrictions(player: &Player, snapshot: &RestrictionSnapshot) {
+    let payload = encode_s2c_restrictions(
+        &snapshot.allowed,
+        &snapshot.denied,
+        snapshot.infinite_reach_limit,
+        &[],
+    );
+    send_payload(player, s2c::RESTRICTIONS, payload).await;
+}
+
+/// Scans `data_folder/blueprints` recursively and returns `(manifest_key, header, thumbnail)` tuples.
+///
+/// Time complexity: O(F) in the number of `.bp` files `F`.
+pub fn scan_blueprint_manifest(
+    data_folder: &Path,
+    max_nbt_bytes: usize,
+) -> Vec<(String, BlueprintHeader, Vec<u8>)> {
+    let root = data_folder.join("blueprints");
+    let mut entries = Vec::new();
+    collect_blueprints(&root, &root, max_nbt_bytes, &mut entries);
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
+}
+
+fn collect_blueprints(
+    root: &Path,
+    dir: &Path,
+    max_nbt_bytes: usize,
+    out: &mut Vec<(String, BlueprintHeader, Vec<u8>)>,
+) {
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_blueprints(root, &path, max_nbt_bytes, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("bp") {
+            let Ok(rel) = path.strip_prefix(root) else {
+                continue;
+            };
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            let key = format!("/{}", rel_str.trim_end_matches(".bp"));
+            if let Ok(bytes) = fs::read(&path)
+                && let Ok((header, thumb)) = read_bp_manifest_entry(&bytes, max_nbt_bytes)
+            {
+                out.push((key, header, thumb));
+            }
+        }
+    }
+}
+
+/// Sends the blueprint manifest packets to `player`.
+pub async fn send_blueprint_manifest(player: &Player, data_folder: &Path, max_nbt_bytes: usize) {
+    let entries = scan_blueprint_manifest(data_folder, max_nbt_bytes);
+    for pkt in encode_s2c_blueprint_manifest(&entries) {
+        send_payload(player, s2c::BLUEPRINT_MANIFEST, pkt).await;
+    }
+}
+
+/// Sends all valid server heightmaps (`<= 2 MB`) from `data_folder/heightmaps/`.
+///
+/// Time complexity: O(H) in heightmap file count `H` and total image bytes.
+pub async fn send_server_heightmaps(player: &Player, data_folder: &Path) {
+    let dir = data_folder.join("heightmaps");
+    let Ok(read_dir) = fs::read_dir(&dir) else {
+        return;
+    };
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if let Ok(bytes) = fs::read(&path)
+            && !bytes.is_empty()
+            && bytes.len() <= MAX_HEIGHTMAP_BYTES
+        {
+            files.push((name.to_owned(), bytes));
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, bytes) in files {
+        send_payload(
+            player,
+            s2c::ADD_SERVER_HEIGHTMAP,
+            encode_s2c_add_server_heightmap(&name, &bytes),
+        )
+        .await;
+    }
+}
+
+/// Resolves a Minecraft dimension string (e.g. `"minecraft:overworld"`, `"minecraft:the_nether"`,
+/// `"minecraft:the_end"`, or a custom world name) to a loaded Pumpkin [`World`].
+///
+/// Time complexity: O(W) in the number of loaded worlds `W`.
+pub fn find_world_by_dimension(worlds: Vec<World>, dimension_key: &str) -> Option<World> {
+    let norm = dimension_key
+        .strip_prefix("minecraft:")
+        .unwrap_or(dimension_key);
+    worlds.into_iter().find(|w| {
+        let w_dim = w.get_dimension();
+        let w_dim_norm = w_dim.strip_prefix("minecraft:").unwrap_or(&w_dim);
+        w_dim == dimension_key
+            || w_dim_norm == norm
+            || w.get_name() == dimension_key
+            || w.get_name() == norm
+    })
+}
