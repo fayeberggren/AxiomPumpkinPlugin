@@ -434,7 +434,7 @@ async fn handle_teleport(
         return Ok(());
     }
     let worlds = server.get_all_worlds();
-    let Some(target_world) = find_world_by_dimension(worlds, &pkt.dimension) else {
+    let Some(target_world) = find_world_by_dimension(player, worlds, &pkt.dimension) else {
         return Ok(());
     };
     let allowed = {
@@ -479,7 +479,7 @@ async fn handle_set_world_time(
         return Ok(());
     }
     let worlds = server.get_all_worlds();
-    let Some(world) = find_world_by_dimension(worlds, &pkt.dimension) else {
+    let Some(world) = find_world_by_dimension(player, worlds, &pkt.dimension) else {
         return Ok(());
     };
     let allowed = {
@@ -686,7 +686,7 @@ async fn handle_set_buffer(
     }
 
     let worlds = server.get_all_worlds();
-    let Some(world) = find_world_by_dimension(worlds, &pkt.dimension) else {
+    let Some(world) = find_world_by_dimension(player, worlds, &pkt.dimension) else {
         return Ok(());
     };
     let player_uuid = wit_to_uuid(player.get_id());
@@ -1012,7 +1012,7 @@ async fn handle_request_chunk_data(
     }
 
     let worlds = server.get_all_worlds();
-    let Some(world) = find_world_by_dimension(worlds, &pkt.dimension) else {
+    let Some(world) = find_world_by_dimension(player, worlds, &pkt.dimension) else {
         send_payload(
             player,
             s2c::RESPONSE_CHUNK_DATA,
@@ -1161,7 +1161,7 @@ async fn handle_tick_blocks(
         return Ok(());
     }
     let worlds = server.get_all_worlds();
-    let Some(world) = find_world_by_dimension(worlds, &pkt.dimension) else {
+    let Some(world) = find_world_by_dimension(player, worlds, &pkt.dimension) else {
         return Ok(());
     };
     let allowed = {

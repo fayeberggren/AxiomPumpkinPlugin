@@ -427,19 +427,30 @@ pub async fn send_server_heightmaps(player: &Player, data_folder: &Path) {
 }
 
 /// Resolves a Minecraft dimension string (e.g. `"minecraft:overworld"`, `"minecraft:the_nether"`,
-/// `"minecraft:the_end"`, or a custom world name) to a loaded Pumpkin [`World`].
+/// `"minecraft:the_end"`, or a custom world name) to a loaded Pumpkin [`World`], preferring the
+/// player's current world whenever its dimension or name matches (essential on multi-world
+/// servers where many plot/island worlds all share `minecraft:overworld`).
 ///
 /// Time complexity: O(W) in the number of loaded worlds `W`.
-pub fn find_world_by_dimension(worlds: Vec<World>, dimension_key: &str) -> Option<World> {
+pub fn find_world_by_dimension(
+    player: &Player,
+    worlds: Vec<World>,
+    dimension_key: &str,
+) -> Option<World> {
     let norm = dimension_key
         .strip_prefix("minecraft:")
         .unwrap_or(dimension_key);
-    worlds.into_iter().find(|w| {
+    let matches_world = |w: &World| {
         let w_dim = w.get_dimension();
         let w_dim_norm = w_dim.strip_prefix("minecraft:").unwrap_or(&w_dim);
         w_dim == dimension_key
             || w_dim_norm == norm
             || w.get_name() == dimension_key
             || w.get_name() == norm
-    })
+    };
+    let current = player.get_world();
+    if matches_world(&current) {
+        return Some(current);
+    }
+    worlds.into_iter().find(matches_world)
 }
