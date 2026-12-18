@@ -155,7 +155,16 @@ async fn dispatch_channel(
             handle_set_no_physical_trigger(state, player, &mut reader).await
         }
         c2s::SET_WORLD_PROPERTY => handle_set_world_property(state, player, &mut reader).await,
-        c2s::SET_BLOCK => handle_set_block(state, player, &mut reader).await,
+        c2s::SET_BLOCK => {
+            // `SET_BLOCK` is capped at 1.024 entries (~12 KiB) and never needs `axiom:tunnel`;
+            // rejecting tunnelled `SET_BLOCK` prevents bypassing outer `PlayerCustomPayloadEvent`
+            // plugin guards (e.g. GenSlop).
+            if from_tunnel {
+                Err("axiom:set_block is not permitted inside axiom:tunnel".to_owned())
+            } else {
+                handle_set_block(state, player, &mut reader).await
+            }
+        }
         c2s::SET_BUFFER => handle_set_buffer(state, server, player, &mut reader).await,
         c2s::REQUEST_CHUNK_DATA => {
             handle_request_chunk_data(state, server, player, &mut reader).await
