@@ -30,8 +30,8 @@ use crate::plugin::state::{
 };
 use crate::protocol::{
     API_VERSION, BlockPos, BufReader, BufWriter, MAX_S2C_CHUNK_RESPONSE_BYTES,
-    MAX_S2C_ENTITY_RESPONSE_BYTES, PACKET_ID_BLOCK_CHANGED_ACK, PACKET_ID_CHUNKS_BIOMES,
-    PROTOCOL_VERSION, c2s,
+    MAX_S2C_ENTITY_RESPONSE_BYTES, PACKET_ID_BLOCK_CHANGED_ACK, PACKET_ID_CHUNKS_BIOMES, c2s,
+    is_supported_protocol_version,
     nbt::{
         NbtCompound, NbtTag, read_unnamed_compound, sanitize_entity_nbt, write_unnamed_compound,
     },
@@ -267,7 +267,7 @@ async fn handle_hello(state: &Arc<Mutex<PluginState>>, player: &Player, data: &[
         return;
     }
 
-    if hello.protocol_version != PROTOCOL_VERSION {
+    if !is_supported_protocol_version(hello.protocol_version) {
         {
             let mut st = state.lock().unwrap();
             if let Some(session) = st.sessions.get_mut(&player_uuid) {
@@ -275,7 +275,7 @@ async fn handle_hello(state: &Arc<Mutex<PluginState>>, player: &Player, data: &[
             }
         }
         let msg = format!(
-            "Incompatible Minecraft protocol version: client {}, server {PROTOCOL_VERSION} (MC 26.4)",
+            "Incompatible Minecraft protocol version: client {}, server supports 778-779 (MC 26.4-26.4.1)",
             hello.protocol_version
         );
         send_payload(player, s2c::GOODBYE, encode_s2c_goodbye(&msg)).await;

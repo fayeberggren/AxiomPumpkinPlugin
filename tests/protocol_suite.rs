@@ -368,6 +368,10 @@ fn c2s_and_s2c_packet_codecs_roundtrip() {
     assert_eq!(h.protocol_version, PROTOCOL_VERSION);
     assert_eq!(h.handshake_id, 0x1122_3344_5566_7788);
     assert!(r.ensure_fully_read().is_ok());
+    assert!(axiom_pumpkin_plugin::protocol::is_supported_protocol_version(778));
+    assert!(axiom_pumpkin_plugin::protocol::is_supported_protocol_version(779));
+    assert!(!axiom_pumpkin_plugin::protocol::is_supported_protocol_version(777));
+    assert!(!axiom_pumpkin_plugin::protocol::is_supported_protocol_version(780));
 
     // Enable
     let enable = encode_s2c_enable(31_000, 2_097_152, &[c2s::TUNNEL, c2s::SET_BUFFER]);

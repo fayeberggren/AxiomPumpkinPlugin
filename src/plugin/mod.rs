@@ -118,7 +118,7 @@ impl CommandHandler for AxiomDebugCommand {
             let active_count = st.sessions.values().filter(|s| s.active).count();
             let total_sessions = st.sessions.len();
             format!(
-                "Axiom Pumpkin Plugin v{} | API v{API_VERSION} | MC protocol {PROTOCOL_VERSION} | active players: {active_count}/{total_sessions} | rate limit: {} sections/s | annotations: {} | blueprints: {} | world properties: {} | relight buffer edits: {}",
+                "Axiom Pumpkin Plugin v{} | API v{API_VERSION} | MC protocol {PROTOCOL_VERSION} (accepts 778-779) | active players: {active_count}/{total_sessions} | rate limit: {} sections/s | annotations: {} | blueprints: {} | world properties: {} | relight buffer edits: {}",
                 env!("CARGO_PKG_VERSION"),
                 st.config.effective_rate_limit(),
                 st.config.raw.allow_annotations,
@@ -401,7 +401,7 @@ impl Plugin for AxiomPlugin {
         }
 
         tracing::info!(
-            "Axiom Pumpkin Plugin v{} loaded (Axiom API v{API_VERSION}, MC protocol {PROTOCOL_VERSION})",
+            "Axiom Pumpkin Plugin v{} loaded (Axiom API v{API_VERSION}, MC protocol {PROTOCOL_VERSION}, accepts 778-779)",
             env!("CARGO_PKG_VERSION")
         );
         Ok(())

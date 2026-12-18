@@ -9,8 +9,18 @@ use std::fmt;
 pub const API_VERSION: i32 = 10;
 /// Minecraft Java Edition 26.4 network protocol version (matches Pumpkin 0.3.0+26.4-26.70).
 pub const PROTOCOL_VERSION: i32 = 778;
+/// Minecraft Java Edition client protocol versions with identical 26.4 block/biome/entity
+/// registries (`778` = 26.4, `779` = 26.4.1 hotfix via Velocity + ViaVersion).
+pub const SUPPORTED_PROTOCOL_VERSIONS: [i32; 2] = [778, 779];
 /// Minecraft 26.4 world/data version (`WORLD_VERSION = 5136` in Pumpkin `0.3.0+26.4-26.70`).
 pub const DATA_VERSION: i32 = 5136;
+
+/// Returns whether a client's reported Minecraft protocol version shares Pumpkin `26.4`'s registries.
+///
+/// Time complexity: O(1).
+pub const fn is_supported_protocol_version(protocol_version: i32) -> bool {
+    protocol_version == 778 || protocol_version == 779
+}
 
 pub const SERVER_CONFIG_VERSION: u8 = 0;
 pub const BLUEPRINT_VERSION: i32 = 2;
