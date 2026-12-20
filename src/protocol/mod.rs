@@ -7,13 +7,13 @@ use std::fmt;
 
 /// Axiom network API version implemented by this plugin (matches AxiomPaperPlugin 6.0.1+26.4).
 pub const API_VERSION: i32 = 10;
-/// Minecraft Java Edition 26.4 network protocol version (matches Pumpkin 0.3.0+26.4-26.70).
-pub const PROTOCOL_VERSION: i32 = 778;
-/// Minecraft Java Edition client protocol versions with identical 26.4 block/biome/entity
-/// registries (`778` = 26.4, `779` = 26.4.1 hotfix via Velocity + ViaVersion).
+/// Minecraft Java Edition 26.4.1 network protocol version (matches Pumpkin `sha-d93303e`).
+pub const PROTOCOL_VERSION: i32 = 779;
+/// Minecraft Java Edition client protocol versions with identical 26.4/26.4.1 block/biome/entity
+/// registries (`778` = 26.4, `779` = 26.4.1).
 pub const SUPPORTED_PROTOCOL_VERSIONS: [i32; 2] = [778, 779];
-/// Minecraft 26.4 world/data version (`WORLD_VERSION = 5136` in Pumpkin `0.3.0+26.4-26.70`).
-pub const DATA_VERSION: i32 = 5136;
+/// Minecraft 26.4.1 world/data version (`WORLD_VERSION = 5141` in Pumpkin `sha-d93303e`).
+pub const DATA_VERSION: i32 = 5141;
 
 /// Returns whether a client's reported Minecraft protocol version shares Pumpkin `26.4`'s registries.
 ///

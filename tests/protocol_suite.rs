@@ -358,7 +358,7 @@ fn c2s_and_s2c_packet_codecs_roundtrip() {
     // Hello
     let mut w = BufWriter::new();
     w.write_varint(API_VERSION);
-    w.write_varint(5136);
+    w.write_varint(5141);
     w.write_varint(PROTOCOL_VERSION);
     w.write_i64(0x1122_3344_5566_7788);
     let b = w.into_bytes();
