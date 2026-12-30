@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 authors = ["Faye Berggren"]
 description = "Server-side Axiom support plugin for PumpkinMC (Minecraft 26.4, Axiom API v10)."
-license = "Apache-2.0"
+license = "MIT"
 
 [lib]
 crate-type = ["cdylib", "rlib"]

@@ -71,6 +71,6 @@ cargo test --target x86_64-unknown-linux-gnu
 
 ## Licence & Attribution
 
-Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Licensed under the MIT License. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
 Protocol definitions and `assets/block_entities_v1.dict` are derived from [Moulberry/AxiomPaperPlugin](https://github.com/Moulberry/AxiomPaperPlugin) (MIT License).

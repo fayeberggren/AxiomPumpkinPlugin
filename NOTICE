@@ -1,7 +1,7 @@
 Axiom Pumpkin Plugin
 Copyright 2026 Faye Berggren
 
-This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+This product is licensed under the MIT License (see LICENSE).
 
 This project implements the Axiom server protocol derived from
 Moulberry/AxiomPaperPlugin (https://github.com/Moulberry/AxiomPaperPlugin)
