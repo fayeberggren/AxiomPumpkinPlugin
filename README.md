@@ -13,7 +13,7 @@ rustup target add wasm32-wasip3
 cargo release
 ```
 
-The versioned release binary is written to `target/release/axiom-pumpkin-plugin-v<version>.wasm`. You can also run `cargo build --release` directly for the raw unstripped component at `target/wasm32-wasip3/release/axiom_pumpkin_plugin.wasm`.
+The versioned release binary is written to `target/release/axiom-pumpkin-plugin-v<version>.wasm`. If the `nightly` toolchain with `rust-src` and `wasm32-wasip3` is installed (`rustup toolchain install nightly -c rust-src -t wasm32-wasip3`), `cargo release` automatically rebuilds `std` for size with immediate-abort panics; otherwise it falls back to the active stable toolchain. You can also run `cargo build --release` directly for the raw unstripped component at `target/wasm32-wasip3/release/axiom_pumpkin_plugin.wasm`.
 
 ## Testing
 
