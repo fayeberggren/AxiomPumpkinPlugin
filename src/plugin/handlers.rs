@@ -829,6 +829,7 @@ async fn handle_set_buffer(
             let mut disallowed = DisallowedBlockCache::new(state);
             let mut be_id_cache = StateBeIdCache::new();
             let mut nbt_buf = BufWriter::new();
+            let mut cached_chunk: Option<(i32, i32, pumpkin_plugin_api::host::world::Chunk)> = None;
             for sec in sections {
                 let base_x = sec.section_pos.x << 4;
                 let base_y = sec.section_pos.y << 4;
@@ -836,17 +837,29 @@ async fn handle_set_buffer(
                 if base_y + 15 < min_y || base_y >= max_y {
                     continue;
                 }
+                if matches!(sec.states, PalettedSection::Single { value, .. } if value == void_air_id)
+                    && sec.block_entities.is_empty()
+                {
+                    continue;
+                }
 
-                let Some(chunk) = get_or_load_chunk(
-                    &world,
-                    sec.section_pos.x,
-                    sec.section_pos.z,
-                    player_cx,
-                    player_cz,
-                    max_load_dist,
-                )
-                .await
-                else {
+                // Reuse the `Chunk` handle across vertical sections in the same (cx, cz) column.
+                let cx = sec.section_pos.x;
+                let cz = sec.section_pos.z;
+                let same_col = matches!(&cached_chunk, Some((ccx, ccz, c)) if *ccx == cx && *ccz == cz && c.is_loaded());
+                if !same_col {
+                    cached_chunk = get_or_load_chunk(
+                        &world,
+                        cx,
+                        cz,
+                        player_cx,
+                        player_cz,
+                        max_load_dist,
+                    )
+                    .await
+                    .map(|c| (cx, cz, c));
+                }
+                let Some((_, _, ref chunk)) = cached_chunk else {
                     continue;
                 };
 
@@ -861,14 +874,11 @@ async fn handle_set_buffer(
                             && let Ok(state_id) = u16::try_from(single)
                             && !disallowed.is_disallowed(state, state_id)
                         {
-                            for y in y_lo..y_hi {
-                                if !relight && !chunk.is_loaded() {
-                                    break;
-                                }
-                                let abs_y = base_y + y as i32;
-                                for z in 0..16i32 {
-                                    for x in 0..16i32 {
-                                        if relight {
+                            if relight {
+                                for y in y_lo..y_hi {
+                                    let abs_y = base_y + y as i32;
+                                    for z in 0..16i32 {
+                                        for x in 0..16i32 {
                                             world
                                                 .set_block_state(
                                                     WitBlockPos {
@@ -880,7 +890,14 @@ async fn handle_set_buffer(
                                                     flags_silent_place(),
                                                 )
                                                 .await;
-                                        } else {
+                                        }
+                                    }
+                                }
+                            } else if chunk.is_loaded() {
+                                for y in y_lo..y_hi {
+                                    let abs_y = base_y + y as i32;
+                                    for z in 0..16i32 {
+                                        for x in 0..16i32 {
                                             chunk.set_block_state(
                                                 WitBlockPos { x, y: abs_y, z },
                                                 state_id,
@@ -892,27 +909,23 @@ async fn handle_set_buffer(
                         }
                     }
                     PalettedSection::Dense(dense) => {
-                        for y in y_lo..y_hi {
-                            if !relight && !chunk.is_loaded() {
-                                break;
-                            }
-                            let abs_y = base_y + y as i32;
-                            for z in 0..16usize {
-                                for x in 0..16usize {
-                                    let state_id_u32 = dense[block_section_index(x, y, z)];
-                                    if state_id_u32 == void_air_id
-                                        || (state_id_u32 as usize) >= max_block_state_id
-                                    {
-                                        continue;
-                                    }
-                                    let Ok(state_id) = u16::try_from(state_id_u32) else {
-                                        continue;
-                                    };
-                                    if disallowed.is_disallowed(state, state_id) {
-                                        continue;
-                                    }
-
-                                    if relight {
+                        if relight {
+                            for y in y_lo..y_hi {
+                                let abs_y = base_y + y as i32;
+                                for z in 0..16usize {
+                                    for x in 0..16usize {
+                                        let state_id_u32 = dense[block_section_index(x, y, z)];
+                                        if state_id_u32 == void_air_id
+                                            || (state_id_u32 as usize) >= max_block_state_id
+                                        {
+                                            continue;
+                                        }
+                                        let Ok(state_id) = u16::try_from(state_id_u32) else {
+                                            continue;
+                                        };
+                                        if disallowed.is_disallowed(state, state_id) {
+                                            continue;
+                                        }
                                         world
                                             .set_block_state(
                                                 WitBlockPos {
@@ -924,7 +937,31 @@ async fn handle_set_buffer(
                                                 flags_silent_place(),
                                             )
                                             .await;
-                                    } else {
+                                    }
+                                }
+                            }
+                        } else if chunk.is_loaded() {
+                            // Synchronous hot loop: zero `.await` yields, single load check per section.
+                            let check_disallowed = disallowed.enabled;
+                            for y in y_lo..y_hi {
+                                let abs_y = base_y + y as i32;
+                                for z in 0..16usize {
+                                    let row_base = (y << 8) | (z << 4);
+                                    for x in 0..16usize {
+                                        let state_id_u32 = dense[row_base | x];
+                                        if state_id_u32 == void_air_id
+                                            || (state_id_u32 as usize) >= max_block_state_id
+                                        {
+                                            continue;
+                                        }
+                                        let Ok(state_id) = u16::try_from(state_id_u32) else {
+                                            continue;
+                                        };
+                                        if check_disallowed
+                                            && disallowed.is_disallowed(state, state_id)
+                                        {
+                                            continue;
+                                        }
                                         chunk.set_block_state(
                                             WitBlockPos {
                                                 x: x as i32,
@@ -1003,6 +1040,7 @@ async fn handle_set_buffer(
                 .collect();
 
             let mut touched_chunks: Vec<i64> = Vec::new();
+            let mut last_loaded_col: Option<(i32, i32)> = None;
 
             for sec in sections {
                 let base_x = sec.section_pos.x << 4;
@@ -1011,18 +1049,22 @@ async fn handle_set_buffer(
                 if base_y + 15 < min_y || base_y >= max_y {
                     continue;
                 }
-                if get_or_load_chunk(
-                    &world,
-                    sec.section_pos.x,
-                    sec.section_pos.z,
-                    player_cx,
-                    player_cz,
-                    max_load_dist,
-                )
-                .await
-                .is_none()
-                {
-                    continue;
+                let col = (sec.section_pos.x, sec.section_pos.z);
+                if last_loaded_col != Some(col) {
+                    if get_or_load_chunk(
+                        &world,
+                        col.0,
+                        col.1,
+                        player_cx,
+                        player_cz,
+                        max_load_dist,
+                    )
+                    .await
+                    .is_none()
+                    {
+                        continue;
+                    }
+                    last_loaded_col = Some(col);
                 }
 
                 // Pumpkin stores biomes at 4x4x4 resolution; collapse to 64 cells per section
@@ -1139,7 +1181,7 @@ fn broadcast_chunk_biomes(world: World, touched_chunks: &[i64]) {
                         }
                     }
                 }
-                sections.push(PalettedSection::from_dense(ids));
+                sections.push(PalettedSection::Dense(ids));
             }
         }
         entries.push((cx, cz, sections));
@@ -1220,6 +1262,7 @@ async fn handle_request_chunk_data(
     let mut out_sections: Vec<(BlockPos, Option<PalettedSection>)> = Vec::new();
     let mut be_state_cache = StateBoolCache::new();
     let mut seen_section_keys: Vec<i64> = Vec::new();
+    let mut last_loaded_col: Option<(i32, i32)> = None;
     if can_req_chunk {
         for sec_pos in &pkt.sections {
             let base_x = sec_pos.x << 4;
@@ -1229,19 +1272,23 @@ async fn handle_request_chunk_data(
                 out_sections.push((*sec_pos, None));
                 continue;
             }
-            if get_or_load_chunk(
-                &world,
-                sec_pos.x,
-                sec_pos.z,
-                player_cx,
-                player_cz,
-                max_load_dist,
-            )
-            .await
-            .is_none()
-            {
-                out_sections.push((*sec_pos, None));
-                continue;
+            let col = (sec_pos.x, sec_pos.z);
+            if last_loaded_col != Some(col) {
+                if get_or_load_chunk(
+                    &world,
+                    col.0,
+                    col.1,
+                    player_cx,
+                    player_cz,
+                    max_load_dist,
+                )
+                .await
+                .is_none()
+                {
+                    out_sections.push((*sec_pos, None));
+                    continue;
+                }
+                last_loaded_col = Some(col);
             }
 
             let sec_key = sec_pos.as_long();
@@ -1452,8 +1499,9 @@ async fn handle_request_entity_data(
                 let Some(entity) = world.get_entity_by_uuid(uuid_to_wit(uuid)) else {
                     continue;
                 };
-                if is_entity_editable(state, entity.get_type()) {
-                    results.push((uuid, synthesize_entity_nbt(&entity)));
+                let et = entity.get_type();
+                if is_entity_editable(state, et) {
+                    results.push((uuid, synthesize_entity_nbt(&entity, et)));
                 }
             }
         }
@@ -1502,11 +1550,14 @@ async fn handle_spawn_entity(
         let copy_source = entry
             .copy_from
             .and_then(|u| world.get_entity_by_uuid(uuid_to_wit(u)))
-            .filter(|e| is_entity_editable(state, e.get_type()));
+            .and_then(|e| {
+                let et = e.get_type();
+                is_entity_editable(state, et).then_some((e, et))
+            });
         let entity_type = tag
             .get_str("id")
             .and_then(parse_entity_type)
-            .or_else(|| copy_source.as_ref().map(|e| e.get_type()));
+            .or_else(|| copy_source.as_ref().map(|&(_, et)| et));
 
         let Some(entity_type) = entity_type else {
             continue;
@@ -1525,12 +1576,12 @@ async fn handle_spawn_entity(
             )
             .await
         {
-            if let Some(source) = copy_source {
-                let mut merged = synthesize_entity_nbt(&source);
+            if let Some((source, source_type)) = copy_source {
+                let mut merged = synthesize_entity_nbt(&source, source_type);
                 crate::protocol::nbt::merge_axiom_nbt(&mut merged, &tag);
-                apply_nbt_to_entity(&spawned, &merged);
+                apply_nbt_to_entity(&spawned, entity_type, &merged);
             } else {
-                apply_nbt_to_entity(&spawned, &tag);
+                apply_nbt_to_entity(&spawned, entity_type, &tag);
             }
         }
     }
@@ -1565,7 +1616,8 @@ async fn handle_manipulate_entity(
         let Some(entity) = world.get_entity_by_uuid(uuid_to_wit(entry.uuid)) else {
             continue;
         };
-        if !is_entity_editable(state, entity.get_type()) {
+        let entity_type = entity.get_type();
+        if !is_entity_editable(state, entity_type) {
             continue;
         }
 
@@ -1573,10 +1625,12 @@ async fn handle_manipulate_entity(
             if !is_pose_finite(upd.x, upd.y, upd.z, upd.yaw, upd.pitch) {
                 continue;
             }
-            let (cur_x, cur_y, cur_z) = entity.get_position();
-            let cur_yaw = entity.get_yaw();
-            let cur_pitch = entity.get_pitch();
             let flags = upd.relative_flags;
+            let (cur_x, cur_y, cur_z) = if (flags & 0x07) != 0 {
+                entity.get_position()
+            } else {
+                (0.0, 0.0, 0.0)
+            };
             let new_x = if (flags & 0x01) != 0 {
                 cur_x + upd.x
             } else {
@@ -1593,12 +1647,12 @@ async fn handle_manipulate_entity(
                 upd.z
             };
             let new_yaw = if (flags & 0x08) != 0 {
-                cur_yaw + upd.yaw
+                entity.get_yaw() + upd.yaw
             } else {
                 upd.yaw
             };
             let new_pitch = if (flags & 0x10) != 0 {
-                cur_pitch + upd.pitch
+                entity.get_pitch() + upd.pitch
             } else {
                 upd.pitch
             };
@@ -1615,7 +1669,7 @@ async fn handle_manipulate_entity(
             if !disable_sanitization {
                 sanitize_entity_nbt(&mut delta);
             }
-            apply_nbt_to_entity(&entity, &delta);
+            apply_nbt_to_entity(&entity, entity_type, &delta);
         }
 
         match &entry.passengers {

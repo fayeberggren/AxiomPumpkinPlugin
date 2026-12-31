@@ -48,6 +48,23 @@ impl TunnelAssembler {
         let is_first = (flags & TUNNEL_BUFFER_FLAG_FIRST) != 0;
         let is_last = (flags & TUNNEL_BUFFER_FLAG_LAST) != 0;
 
+        // Allow modest header overhead above max_packet_size for the outer inner-header wrapper.
+        let max_assembled = max_packet_size.saturating_add(4096);
+
+        // Single-fragment fast path: decode directly from `body` with zero buffer copy.
+        if is_first && is_last {
+            self.buffer.clear();
+            self.in_progress = false;
+            if body.len() > max_assembled {
+                return Err(ProtocolError::LimitExceeded {
+                    what: "tunnel_buffer",
+                    count: body.len(),
+                    max: max_assembled,
+                });
+            }
+            return decode_inner_tunnel_packet(body, max_packet_size).map(Some);
+        }
+
         if is_first {
             self.buffer.clear();
             self.in_progress = true;
@@ -57,8 +74,6 @@ impl TunnelAssembler {
             ));
         }
 
-        // Allow modest header overhead above max_packet_size for the outer inner-header wrapper.
-        let max_assembled = max_packet_size.saturating_add(4096);
         let new_len = self.buffer.len().saturating_add(body.len());
         if new_len > max_assembled {
             self.reset();

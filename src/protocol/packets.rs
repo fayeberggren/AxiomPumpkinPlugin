@@ -514,8 +514,11 @@ impl C2sSetBuffer {
                 let sections =
                     read_sections_until_sentinel(reader, "biome_buffer_sections", |r, pos| {
                         let bytes = r.read_bytes(4096)?;
-                        let mut arr = Box::new([0u8; 4096]);
-                        arr.copy_from_slice(bytes);
+                        let arr: Box<[u8; 4096]> = bytes
+                            .to_vec()
+                            .into_boxed_slice()
+                            .try_into()
+                            .map_err(|_| ProtocolError::UnexpectedEof)?;
                         Ok(BiomeBufferSection {
                             section_pos: pos,
                             values: arr,

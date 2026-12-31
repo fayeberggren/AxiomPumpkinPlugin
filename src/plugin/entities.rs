@@ -212,11 +212,14 @@ pub fn entity_type_to_id(et: EntityType) -> String {
 
 /// Applies supported entity and display-entity NBT fields to a Pumpkin [`Entity`].
 ///
-/// Pumpkin 0.3.1+26.4.1-26.70 does not expose raw entity NBT mutation in WIT; this bridges all
-/// generic flags, tags, and display/interaction entity fields that WIT supports.
+/// Uses the already-known `entity_type` to skip irrelevant display/interaction WIT conversions
+/// on every manipulation packet.
 ///
 /// Time complexity: O(k) in the number of NBT entries `k`.
-pub fn apply_nbt_to_entity(entity: &Entity, nbt: &NbtCompound) {
+pub fn apply_nbt_to_entity(entity: &Entity, entity_type: EntityType, nbt: &NbtCompound) {
+    if nbt.is_empty() {
+        return;
+    }
     if let Some(v) = nbt.get_bool("Invulnerable") {
         entity.set_invulnerable(v);
     }
@@ -253,99 +256,156 @@ pub fn apply_nbt_to_entity(entity: &Entity, nbt: &NbtCompound) {
         }
     }
 
-    if let Some(display) = DisplayEntity::from_entity(entity) {
-        apply_display_nbt(&display, nbt);
-    }
-    if let Some(block_display) = BlockDisplayEntity::from_entity(entity)
-        && let Some(bs) = nbt.get_compound("block_state")
-        && let Some(name) = bs.get_str("Name")
-    {
-        let props: Vec<(String, String)> = bs
-            .get_compound("Properties")
-            .map(|c| {
-                c.iter()
-                    .filter_map(|(k, v)| v.as_str().map(|s| (k.to_owned(), s.to_owned())))
-                    .collect()
-            })
-            .unwrap_or_default();
-        if let Some(state_id) = resolve_block_state_any(name, &props) {
-            block_display.set_block_state_id(state_id);
+    match entity_type {
+        EntityType::BlockDisplay | EntityType::TextDisplay | EntityType::ItemDisplay => {
+            if let Some(display) = DisplayEntity::from_entity(entity) {
+                apply_display_nbt(&display, nbt);
+            }
+            match entity_type {
+                EntityType::BlockDisplay => {
+                    if let Some(bs) = nbt.get_compound("block_state")
+                        && let Some(name) = bs.get_str("Name")
+                        && let Some(block_display) = BlockDisplayEntity::from_entity(entity)
+                    {
+                        let props: Vec<(String, String)> = bs
+                            .get_compound("Properties")
+                            .map(|c| {
+                                c.iter()
+                                    .filter_map(|(k, v)| {
+                                        v.as_str().map(|s| (k.to_owned(), s.to_owned()))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if let Some(state_id) = resolve_block_state_any(name, &props) {
+                            block_display.set_block_state_id(state_id);
+                        }
+                    }
+                }
+                EntityType::TextDisplay => {
+                    if let Some(text_display) = TextDisplayEntity::from_entity(entity) {
+                        if let Some(text) = nbt.get_str("text") {
+                            text_display.set_text(TextComponent::text(text));
+                        }
+                        if let Some(lw) = nbt.get_i32("line_width") {
+                            text_display.set_line_width(lw);
+                        }
+                        if let Some(bg) = nbt.get_i32("background") {
+                            text_display.set_background(bg);
+                        }
+                        if let Some(op) = nbt.get("text_opacity").and_then(NbtTag::as_i8) {
+                            text_display.set_text_opacity(op);
+                        }
+                        if let Some(v) = nbt.get_bool("shadow") {
+                            text_display.set_shadow(v);
+                        }
+                        if let Some(v) = nbt.get_bool("see_through") {
+                            text_display.set_see_through(v);
+                        }
+                        if let Some(v) = nbt.get_bool("default_background") {
+                            text_display.set_default_background(v);
+                        }
+                        if let Some(align) = nbt.get_str("alignment") {
+                            text_display.set_alignment(match align {
+                                "left" => TextAlignment::Left,
+                                "right" => TextAlignment::Right,
+                                _ => TextAlignment::Center,
+                            });
+                        }
+                    }
+                }
+                EntityType::ItemDisplay => {
+                    if let Some(mode_str) = nbt.get_str("item_display")
+                        && let Some(item_display) = ItemDisplayEntity::from_entity(entity)
+                    {
+                        item_display.set_item_display_mode(match mode_str {
+                            "thirdperson_lefthand" => ItemDisplayMode::ThirdpersonLefthand,
+                            "thirdperson_righthand" => ItemDisplayMode::ThirdpersonRighthand,
+                            "firstperson_lefthand" => ItemDisplayMode::FirstpersonLefthand,
+                            "firstperson_righthand" => ItemDisplayMode::FirstpersonRighthand,
+                            "head" => ItemDisplayMode::Head,
+                            "gui" => ItemDisplayMode::Gui,
+                            "ground" => ItemDisplayMode::Ground,
+                            "fixed" => ItemDisplayMode::Fixed,
+                            _ => ItemDisplayMode::None,
+                        });
+                    }
+                }
+                _ => {}
+            }
         }
-    }
-    if let Some(text_display) = TextDisplayEntity::from_entity(entity) {
-        if let Some(text) = nbt.get_str("text") {
-            text_display.set_text(TextComponent::text(text));
+        EntityType::Interaction => {
+            if let Some(interaction) = InteractionEntity::from_entity(entity) {
+                if let Some(w) = nbt.get_f32("width").filter(|v| v.is_finite()) {
+                    interaction.set_width(w);
+                }
+                if let Some(h) = nbt.get_f32("height").filter(|v| v.is_finite()) {
+                    interaction.set_height(h);
+                }
+                if let Some(r) = nbt.get_bool("response") {
+                    interaction.set_response(r);
+                }
+            }
         }
-        if let Some(lw) = nbt.get_i32("line_width") {
-            text_display.set_line_width(lw);
-        }
-        if let Some(bg) = nbt.get_i32("background") {
-            text_display.set_background(bg);
-        }
-        if let Some(op) = nbt.get("text_opacity").and_then(NbtTag::as_i8) {
-            text_display.set_text_opacity(op);
-        }
-        if let Some(v) = nbt.get_bool("shadow") {
-            text_display.set_shadow(v);
-        }
-        if let Some(v) = nbt.get_bool("see_through") {
-            text_display.set_see_through(v);
-        }
-        if let Some(v) = nbt.get_bool("default_background") {
-            text_display.set_default_background(v);
-        }
-        if let Some(align) = nbt.get_str("alignment") {
-            text_display.set_alignment(match align {
-                "left" => TextAlignment::Left,
-                "right" => TextAlignment::Right,
-                _ => TextAlignment::Center,
-            });
-        }
-    }
-    if let Some(item_display) = ItemDisplayEntity::from_entity(entity)
-        && let Some(mode_str) = nbt.get_str("item_display")
-    {
-        item_display.set_item_display_mode(match mode_str {
-            "thirdperson_lefthand" => ItemDisplayMode::ThirdpersonLefthand,
-            "thirdperson_righthand" => ItemDisplayMode::ThirdpersonRighthand,
-            "firstperson_lefthand" => ItemDisplayMode::FirstpersonLefthand,
-            "firstperson_righthand" => ItemDisplayMode::FirstpersonRighthand,
-            "head" => ItemDisplayMode::Head,
-            "gui" => ItemDisplayMode::Gui,
-            "ground" => ItemDisplayMode::Ground,
-            "fixed" => ItemDisplayMode::Fixed,
-            _ => ItemDisplayMode::None,
-        });
-    }
-    if let Some(interaction) = InteractionEntity::from_entity(entity) {
-        if let Some(w) = nbt.get_f32("width").filter(|v| v.is_finite()) {
-            interaction.set_width(w);
-        }
-        if let Some(h) = nbt.get_f32("height").filter(|v| v.is_finite()) {
-            interaction.set_height(h);
-        }
-        if let Some(r) = nbt.get_bool("response") {
-            interaction.set_response(r);
-        }
+        _ => {}
     }
 }
 
 fn apply_display_nbt(display: &DisplayEntity, nbt: &NbtCompound) {
     if let Some(tx) = nbt.get_compound("transformation") {
-        let mut current = display.get_transformation();
-        if let Some([x, y, z]) = read_f32_arr::<3>(tx, "translation") {
-            current.translation = Vector3f { x, y, z };
-        }
-        if let Some([x, y, z]) = read_f32_arr::<3>(tx, "scale") {
-            current.scale = Vector3f { x, y, z };
-        }
-        if let Some([x, y, z, w]) = read_f32_arr::<4>(tx, "left_rotation") {
-            current.left_rotation = Quaternionf { x, y, z, w };
-        }
-        if let Some([x, y, z, w]) = read_f32_arr::<4>(tx, "right_rotation") {
-            current.right_rotation = Quaternionf { x, y, z, w };
-        }
-        display.set_transformation(current);
+        let tr = read_f32_arr::<3>(tx, "translation");
+        let sc = read_f32_arr::<3>(tx, "scale");
+        let lr = read_f32_arr::<4>(tx, "left_rotation");
+        let rr = read_f32_arr::<4>(tx, "right_rotation");
+        // Skip the host `get_transformation()` WIT read when all 4 components are supplied.
+        let next = if let (
+            Some([tx, ty, tz]),
+            Some([sx, sy, sz]),
+            Some([lx, ly, lz, lw]),
+            Some([rx, ry, rz, rw]),
+        ) = (tr, sc, lr, rr)
+        {
+            DisplayTransformation {
+                translation: Vector3f {
+                    x: tx,
+                    y: ty,
+                    z: tz,
+                },
+                scale: Vector3f {
+                    x: sx,
+                    y: sy,
+                    z: sz,
+                },
+                left_rotation: Quaternionf {
+                    x: lx,
+                    y: ly,
+                    z: lz,
+                    w: lw,
+                },
+                right_rotation: Quaternionf {
+                    x: rx,
+                    y: ry,
+                    z: rz,
+                    w: rw,
+                },
+            }
+        } else {
+            let mut current = display.get_transformation();
+            if let Some([x, y, z]) = tr {
+                current.translation = Vector3f { x, y, z };
+            }
+            if let Some([x, y, z]) = sc {
+                current.scale = Vector3f { x, y, z };
+            }
+            if let Some([x, y, z, w]) = lr {
+                current.left_rotation = Quaternionf { x, y, z, w };
+            }
+            if let Some([x, y, z, w]) = rr {
+                current.right_rotation = Quaternionf { x, y, z, w };
+            }
+            current
+        };
+        display.set_transformation(next);
     }
     if let Some(v) = nbt.get_i32("interpolation_duration") {
         display.set_interpolation_duration(v);
@@ -417,9 +477,9 @@ fn insert_bool(nbt: &mut NbtCompound, key: &str, value: bool) {
 /// `axiom:request_entity_data` returns usable entity/display metadata and never stalls the client.
 ///
 /// Time complexity: O(t) in the number of scoreboard tags `t`.
-pub fn synthesize_entity_nbt(entity: &Entity) -> NbtCompound {
+pub fn synthesize_entity_nbt(entity: &Entity, entity_type: EntityType) -> NbtCompound {
     let mut nbt = NbtCompound::new();
-    nbt.insert("id", NbtTag::String(entity_type_to_id(entity.get_type())));
+    nbt.insert("id", NbtTag::String(entity_type_to_id(entity_type)));
 
     let (x, y, z) = entity.get_position();
     nbt.insert(
@@ -453,7 +513,11 @@ pub fn synthesize_entity_nbt(entity: &Entity) -> NbtCompound {
         );
     }
 
-    if let Some(display) = DisplayEntity::from_entity(entity) {
+    if matches!(
+        entity_type,
+        EntityType::BlockDisplay | EntityType::TextDisplay | EntityType::ItemDisplay
+    ) && let Some(display) = DisplayEntity::from_entity(entity)
+    {
         let DisplayTransformation {
             translation: t,
             scale: s,
@@ -506,7 +570,9 @@ pub fn synthesize_entity_nbt(entity: &Entity) -> NbtCompound {
         }
     }
 
-    if let Some(interaction) = InteractionEntity::from_entity(entity) {
+    if entity_type == EntityType::Interaction
+        && let Some(interaction) = InteractionEntity::from_entity(entity)
+    {
         nbt.insert("width", NbtTag::Float(interaction.get_width()));
         nbt.insert("height", NbtTag::Float(interaction.get_height()));
         insert_bool(&mut nbt, "response", interaction.get_response());
