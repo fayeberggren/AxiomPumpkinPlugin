@@ -2,30 +2,22 @@
 
 Server-side [Axiom](https://axiom.moulberry.com/) plugin for [PumpkinMC](https://github.com/Pumpkin-MC/Pumpkin) (`0.3.1+26.4.1-26.70`, Minecraft `26.4`–`26.4.1`, Axiom API `v10`).
 
-## Install
+## Installation
 
-Copy `axiom-pumpkin-plugin-v<version>.wasm` into your Pumpkin server's `plugins/` directory and restart the server. On first load, the plugin creates `plugins/data/axiom-pumpkin-plugin/config.toml`.
+Copy `axiom_pumpkin_plugin.wasm` into your Pumpkin server's `plugins/` directory and restart the server. On first load, the plugin creates `plugins/data/axiom-pumpkin-plugin/config.toml`.
 
-## Build a release
-
-To produce a minimally sized `.wasm` binary ready for PumpkinMC or Pumpkin Market, run:
-
-```bash
-./scripts/release.sh
-```
-
-The script runs the host test suite, compiles the `wasm32-wasip3` release component, strips debug custom sections and local file paths, and writes `dist/axiom-pumpkin-plugin-v<version>.wasm` alongside a `.sha256` checksum. If the `nightly` toolchain with `rust-src` and `wasm32-wasip3` is installed, it uses `-Z build-std` and `panic=immediate-abort` for the smallest output; otherwise it falls back to `stable`.
-
-For a plain Cargo build on `stable`:
+## Building from source
 
 ```bash
 rustup target add wasm32-wasip3
 cargo build --release
 ```
 
-## Run tests
+The compiled plugin is written to `target/wasm32-wasip3/release/axiom_pumpkin_plugin.wasm`.
 
-Pure protocol, NBT, Zstd dictionary interoperability (against system `zstd`), `PalettedContainer`, tunnel, blueprint, annotation, and permission tests run natively on the host target:
+## Testing
+
+Run the host test suite (protocol codecs, NBT, Zstd dictionary interop with system `zstd`, `PalettedContainer`, tunnel, blueprints, annotations, config, and permissions):
 
 ```bash
 cargo test --target x86_64-unknown-linux-gnu
