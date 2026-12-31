@@ -130,9 +130,9 @@ const SELF_NAMED_BLOCK_ENTITIES: [&str; 36] = [
 /// Time complexity: O(log K) via binary search over `SELF_NAMED_BLOCK_ENTITIES` (`K = 36`).
 pub fn block_entity_id_for_block(block_name: &str) -> Option<&'static str> {
     let name = block_name.strip_prefix("minecraft:").unwrap_or(block_name);
-    if let Ok(idx) = SELF_NAMED_BLOCK_ENTITIES.binary_search_by_key(&name, |entry| {
-        entry.strip_prefix("minecraft:").unwrap_or(entry)
-    }) {
+    if let Ok(idx) =
+        SELF_NAMED_BLOCK_ENTITIES.binary_search_by_key(&name, |entry| &entry["minecraft:".len()..])
+    {
         return Some(SELF_NAMED_BLOCK_ENTITIES[idx]);
     }
     match name {

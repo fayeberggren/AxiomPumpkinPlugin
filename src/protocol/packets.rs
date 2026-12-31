@@ -6,7 +6,7 @@ use super::{
         write_unnamed_compound,
     },
     palette::PalettedSection,
-    zstd_codec::{decompress_block_entity, encode_block_entity_frame},
+    zstd_codec::{decompress_block_entity, encode_block_entity_frame_with},
 };
 
 /// Zstd-compressed block entity NBT (named root tag, dictionary `0` = `block_entities_v1.dict`).
@@ -21,9 +21,9 @@ impl CompressedBlockEntity {
     pub fn read(reader: &mut BufReader<'_>, max_compressed_bytes: usize) -> ProtoResult<Self> {
         let original_size = reader.read_varint()?;
         if original_size < 0 {
-            return Err(ProtocolError::InvalidData(format!(
-                "negative compressed block entity original_size: {original_size}"
-            )));
+            return Err(ProtocolError::InvalidData(
+                "negative compressed block entity size",
+            ));
         }
         let compression_dict = reader.read_u8()?;
         let compressed = reader.read_byte_array(max_compressed_bytes)?;
@@ -45,10 +45,9 @@ impl CompressedBlockEntity {
     /// Time complexity: O(n) in `original_size`.
     pub fn decompress(&self, max_nbt_bytes: usize) -> ProtoResult<NbtCompound> {
         if self.compression_dict != 0 {
-            return Err(ProtocolError::InvalidData(format!(
-                "unsupported block entity compression dict: {}",
-                self.compression_dict
-            )));
+            return Err(ProtocolError::InvalidData(
+                "unsupported block entity compression dict",
+            ));
         }
         let expected = self.original_size as usize;
         let raw = decompress_block_entity(&self.compressed, expected, max_nbt_bytes)?;
@@ -60,12 +59,10 @@ impl CompressedBlockEntity {
     ///
     /// Time complexity: O(n) in the serialized NBT size `n`.
     pub fn compress(tag: &NbtCompound) -> Self {
-        let mut writer = BufWriter::new();
-        write_named_compound(&mut writer, tag);
-        let uncompressed = writer.into_bytes();
-        let compressed = encode_block_entity_frame(&uncompressed);
+        let (original_size, compressed) =
+            encode_block_entity_frame_with(|w| write_named_compound(w, tag));
         Self {
-            original_size: uncompressed.len() as i32,
+            original_size: original_size as i32,
             compression_dict: 0,
             compressed,
         }
@@ -150,8 +147,8 @@ pub struct BoundsBox {
 ///
 /// Time complexity: O(a + d + b) in allowed perms `a`, denied perms `d`, and bounds `b`.
 pub fn encode_s2c_restrictions(
-    allowed: &[String],
-    denied: &[String],
+    allowed: &[&str],
+    denied: &[&str],
     infinite_reach_limit: i32,
     bounds: &[BoundsBox],
 ) -> Vec<u8> {
@@ -390,9 +387,7 @@ impl C2sSetBlock {
             let pos = r.read_block_pos()?;
             let state = r.read_varint()?;
             if state < 0 {
-                return Err(ProtocolError::InvalidData(format!(
-                    "negative block state id: {state}"
-                )));
+                return Err(ProtocolError::InvalidData("negative block state id"));
             }
             Ok((pos, state as u32))
         })?;
@@ -532,10 +527,8 @@ impl C2sSetBuffer {
                     sections,
                 }
             }
-            other => {
-                return Err(ProtocolError::InvalidData(format!(
-                    "unknown set_buffer type: {other}"
-                )));
+            _ => {
+                return Err(ProtocolError::InvalidData("unknown set_buffer type"));
             }
         };
 
@@ -624,22 +617,21 @@ pub fn encode_s2c_chunk_responses(
 
         // Chunk sections (only if all block entities are already flushed)
         if be_idx == block_entities.len() {
-            let mut sec_buf = BufWriter::new();
             while sec_idx < sections.len() {
                 let (pos, ref opt_sec) = sections[sec_idx];
-                sec_buf.clear();
-                sec_buf.write_block_pos(pos);
+                let mark = w.len();
+                w.write_block_pos(pos);
                 match opt_sec {
                     Some(sec) => {
-                        sec_buf.write_bool(true);
-                        sec.write_blocks(&mut sec_buf, max_block_state_id);
+                        w.write_bool(true);
+                        sec.write_blocks(&mut w, max_block_state_id);
                     }
-                    None => sec_buf.write_bool(false),
+                    None => w.write_bool(false),
                 }
-                if wrote_any && w.len() + sec_buf.len() + 9 > max_packet_bytes {
+                if wrote_any && w.len() + 9 > max_packet_bytes {
+                    w.truncate(mark);
                     break;
                 }
-                w.write_bytes(sec_buf.as_slice());
                 sec_idx += 1;
                 wrote_any = true;
             }
@@ -696,10 +688,10 @@ impl C2sTickBlocks {
                 let max = reader.read_block_pos()?;
                 TickBlocksSelection::Aabb { min, max }
             }
-            other => {
-                return Err(ProtocolError::InvalidData(format!(
-                    "unknown tick_blocks selection type: {other}"
-                )));
+            _ => {
+                return Err(ProtocolError::InvalidData(
+                    "unknown tick_blocks selection type",
+                ));
             }
         };
         Ok(Self {
@@ -751,21 +743,27 @@ pub fn encode_s2c_entity_responses(
 
     let mut packets = Vec::new();
     let mut batch_buf = BufWriter::new();
-    let mut nbt_buf = BufWriter::new();
     let mut batch_count = 0usize;
 
     for (uuid, nbt) in entities {
-        nbt_buf.clear();
-        write_unnamed_compound(&mut nbt_buf, Some(nbt));
-        let entry_size = 16 + nbt_buf.len();
-        if batch_count > 0 && 14 + batch_buf.len() + entry_size > max_packet_bytes {
-            packets.push(flush_batch(false, batch_count, batch_buf.as_slice()));
-            batch_buf.clear();
-            batch_count = 0;
-        }
+        let mark = batch_buf.len();
         batch_buf.write_uuid(*uuid);
-        batch_buf.write_bytes(nbt_buf.as_slice());
-        batch_count += 1;
+        write_unnamed_compound(&mut batch_buf, Some(nbt));
+        if batch_count > 0 && 14 + batch_buf.len() > max_packet_bytes {
+            let entry_len = batch_buf.len() - mark;
+            packets.push(flush_batch(
+                false,
+                batch_count,
+                &batch_buf.as_slice()[..mark],
+            ));
+            batch_buf
+                .as_mut_slice()
+                .copy_within(mark..mark + entry_len, 0);
+            batch_buf.truncate(entry_len);
+            batch_count = 1;
+        } else {
+            batch_count += 1;
+        }
     }
 
     packets.push(flush_batch(true, batch_count, batch_buf.as_slice()));
@@ -886,10 +884,10 @@ impl C2sManipulateEntity {
                 3 => PassengerManipulation::RemoveList(
                     r.read_list(collection_limit, BufReader::read_uuid)?,
                 ),
-                other => {
-                    return Err(ProtocolError::InvalidData(format!(
-                        "unknown passenger manipulation enum: {other}"
-                    )));
+                _ => {
+                    return Err(ProtocolError::InvalidData(
+                        "unknown passenger manipulation enum",
+                    ));
                 }
             };
             Ok(ManipulateEntityEntry {
@@ -961,11 +959,12 @@ pub fn encode_raw_chunks_biomes(
     max_biome_id: usize,
 ) -> Vec<u8> {
     let mut w = BufWriter::new();
+    let mut data = BufWriter::new();
     w.write_varint(chunks.len() as i32);
     for (chunk_x, chunk_z, sections) in chunks {
         let chunk_key = (i64::from(*chunk_z) << 32) | i64::from(*chunk_x as u32);
         w.write_i64(chunk_key);
-        let mut data = BufWriter::new();
+        data.clear();
         for section in sections {
             section.write_section_biomes(&mut data, max_biome_id);
         }

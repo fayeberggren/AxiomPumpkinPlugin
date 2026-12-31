@@ -53,7 +53,7 @@ impl TunnelAssembler {
             self.in_progress = true;
         } else if !self.in_progress {
             return Err(ProtocolError::InvalidData(
-                "received tunnel continuation without FIRST flag".into(),
+                "received tunnel continuation without FIRST flag",
             ));
         }
 
@@ -74,9 +74,13 @@ impl TunnelAssembler {
             return Ok(None);
         }
 
-        let assembled = std::mem::take(&mut self.buffer);
         self.in_progress = false;
-        decode_inner_tunnel_packet(&assembled, max_packet_size).map(Some)
+        let result = decode_inner_tunnel_packet(&self.buffer, max_packet_size);
+        self.buffer.clear();
+        if self.buffer.capacity() > 256 * 1024 {
+            self.buffer.shrink_to(64 * 1024);
+        }
+        result.map(Some)
     }
 }
 
@@ -91,9 +95,9 @@ pub fn decode_inner_tunnel_packet(
     let channel = reader.read_string(32_767)?;
     let uncompressed_size = reader.read_i32()?;
     if uncompressed_size < 0 {
-        return Err(ProtocolError::InvalidData(format!(
-            "negative tunnel uncompressed size: {uncompressed_size}"
-        )));
+        return Err(ProtocolError::InvalidData(
+            "negative tunnel uncompressed size",
+        ));
     }
     let uncompressed_size = uncompressed_size as usize;
     if uncompressed_size > max_packet_size {
@@ -110,10 +114,9 @@ pub fn decode_inner_tunnel_packet(
         decompress_plain(raw_data, uncompressed_size, max_packet_size)?
     } else {
         if raw_data.len() != uncompressed_size {
-            return Err(ProtocolError::InvalidData(format!(
-                "uncompressed tunnel payload length mismatch: expected {uncompressed_size}, got {}",
-                raw_data.len()
-            )));
+            return Err(ProtocolError::InvalidData(
+                "uncompressed tunnel payload length mismatch",
+            ));
         }
         raw_data.to_vec()
     };

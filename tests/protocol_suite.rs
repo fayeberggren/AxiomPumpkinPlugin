@@ -851,9 +851,9 @@ fn safety_limits_and_regression_guards() {
     explicit.insert(AxiomPermission::Entity, false);
     explicit.insert(AxiomPermission::EntitySpawn, true);
     let snap = build_restriction_snapshot(&explicit, true, 256);
-    assert!(snap.allowed.contains(&"axiom.all".to_owned()));
-    assert!(snap.allowed.contains(&"axiom.entity.spawn".to_owned()));
-    assert!(snap.denied.contains(&"axiom.entity.*".to_owned()));
+    assert!(snap.allowed.contains(&"axiom.all"));
+    assert!(snap.allowed.contains(&"axiom.entity.spawn"));
+    assert!(snap.denied.contains(&"axiom.entity.*"));
 
     // 6. Rate limiter handles extreme usize values without wrap/panic
     let mut rl = DispatchRateLimiter::new(10);
@@ -989,4 +989,98 @@ fn flat_toml_parser_and_rfc1952_gzip_edge_cases() {
         assert!(out.status.success());
         assert_eq!(out.stdout, payload);
     }
+
+    // Verify AnnotationData::encoded_len matches AnnotationData::write byte-for-byte on all 6 variants.
+    let all_variants = [
+        AnnotationData::Line {
+            x: -1234,
+            y: 64,
+            z: 999_999,
+            line_width: 2.5,
+            colour: 0x0011_2233,
+            offsets: vec![1, 2, 3, 4, 5],
+        },
+        AnnotationData::Text {
+            text: "Hello Axiom!".into(),
+            pos: [1.0, 2.0, 3.0],
+            rot: [0.0, 0.0, 0.0, 1.0],
+            direction: 2,
+            fallback_yaw: 90.0,
+            scale: 1.5,
+            billboard_mode: 1,
+            colour: -1,
+            shadow: true,
+        },
+        AnnotationData::Image {
+            image_url: "https://example.invalid/a.png".into(),
+            pos: [0.0, 64.0, 0.0],
+            rot: [0.0, 0.0, 0.0, 1.0],
+            direction: 1,
+            fallback_yaw: 0.0,
+            width: 4.0,
+            opacity: 0.8,
+            billboard_mode: 0,
+        },
+        AnnotationData::FreehandOutline {
+            x: 10,
+            y: -5,
+            z: 20,
+            offset_count: 3,
+            colour: 0x00FF_00FF,
+            offsets: vec![9, 8, 7],
+        },
+        AnnotationData::LinesOutline {
+            positions: vec![1, -2, 3_000_000_000],
+            colour: 0x00AA_BBCC,
+        },
+        AnnotationData::BoxOutline {
+            from_x: -100,
+            from_y: -64,
+            from_z: 0,
+            to_x: 100,
+            to_y: 320,
+            to_z: 256,
+            colour: 0x0033_4455,
+        },
+    ];
+    for variant in &all_variants {
+        let mut w = BufWriter::new();
+        variant.write(&mut w);
+        assert_eq!(variant.encoded_len(), w.len());
+    }
+
+    // Verify streaming blueprint manifest reader matches slice reader without reading body.
+    let bp = RawBlueprint {
+        header: BlueprintHeader {
+            version: 2,
+            name: "Streamed".into(),
+            author: "Faye".into(),
+            tags: vec!["test".into()],
+            thumbnail_yaw: 135.0,
+            thumbnail_pitch: 30.0,
+            locked_thumbnail: false,
+            block_count: 0,
+            contains_air: false,
+        },
+        thumbnail: vec![1, 2, 3, 4],
+        sections: Vec::new(),
+        block_entities: Vec::new(),
+        entities: Vec::new(),
+    };
+    let file_bytes = encode_bp_file(
+        &bp,
+        |_| BlockStateDesc {
+            name: "minecraft:void_air".into(),
+            properties: Vec::new(),
+        },
+        65_536,
+    )
+    .unwrap();
+    let mut cursor = std::io::Cursor::new(&file_bytes);
+    let (hdr, thumb) =
+        axiom_pumpkin_plugin::blueprints::read_bp_manifest_from_reader(&mut cursor, 65_536, 65_536)
+            .unwrap();
+    assert_eq!(hdr.name, "Streamed");
+    assert_eq!(thumb, vec![1, 2, 3, 4]);
+    assert!((cursor.position() as usize) < file_bytes.len());
 }

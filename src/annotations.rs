@@ -1,4 +1,4 @@
-use crate::protocol::{BufReader, BufWriter, ProtoResult, ProtocolError, Uuid};
+use crate::protocol::{BufReader, BufWriter, ProtoResult, ProtocolError, Uuid, varint_len};
 
 const ANNOTATIONS_FILE_MAGIC: [u8; 4] = *b"AXAN";
 const ANNOTATIONS_FILE_VERSION: u8 = 1;
@@ -62,6 +62,67 @@ pub enum AnnotationData {
 }
 
 impl AnnotationData {
+    /// Exact serialized byte length matching [`AnnotationData::write`] without allocating.
+    ///
+    /// Time complexity: O(1).
+    pub fn encoded_len(&self) -> usize {
+        match self {
+            Self::Line {
+                x, y, z, offsets, ..
+            } => {
+                1 + varint_len(*x)
+                    + varint_len(*y)
+                    + varint_len(*z)
+                    + 4
+                    + 4
+                    + varint_len(offsets.len() as i32)
+                    + offsets.len()
+            }
+            Self::Text { text, .. } => {
+                1 + varint_len(text.len() as i32) + text.len() + 12 + 16 + 1 + 4 + 4 + 1 + 4 + 1
+            }
+            Self::Image { image_url, .. } => {
+                1 + varint_len(image_url.len() as i32) + image_url.len() + 12 + 16 + 1 + 4 + 4 + 4 + 1
+            }
+            Self::FreehandOutline {
+                x,
+                y,
+                z,
+                offset_count,
+                offsets,
+                ..
+            } => {
+                1 + varint_len(*x)
+                    + varint_len(*y)
+                    + varint_len(*z)
+                    + varint_len(*offset_count)
+                    + 4
+                    + varint_len(offsets.len() as i32)
+                    + offsets.len()
+            }
+            Self::LinesOutline { positions, .. } => {
+                1 + varint_len(positions.len() as i32) + positions.len() * 8 + 4
+            }
+            Self::BoxOutline {
+                from_x,
+                from_y,
+                from_z,
+                to_x,
+                to_y,
+                to_z,
+                ..
+            } => {
+                1 + varint_len(*from_x)
+                    + varint_len(*from_y)
+                    + varint_len(*from_z)
+                    + varint_len(*to_x)
+                    + varint_len(*to_y)
+                    + varint_len(*to_z)
+                    + 4
+            }
+        }
+    }
+
     pub fn set_position(&mut self, new_pos: [f32; 3]) {
         match self {
             Self::Text { pos, .. } | Self::Image { pos, .. } => *pos = new_pos,
@@ -135,9 +196,7 @@ impl AnnotationData {
                 to_z: reader.read_varint()?,
                 colour: reader.read_i32()? | OPAQUE_ALPHA,
             }),
-            other => Err(ProtocolError::InvalidData(format!(
-                "unknown annotation data type: {other}"
-            ))),
+            _ => Err(ProtocolError::InvalidData("unknown annotation data type")),
         }
     }
 
@@ -275,9 +334,7 @@ impl AnnotationUpdateAction {
                 uuid: reader.read_uuid()?,
                 to: reader.read_f32_array()?,
             }),
-            other => Err(ProtocolError::InvalidData(format!(
-                "unknown annotation update action: {other}"
-            ))),
+            _ => Err(ProtocolError::InvalidData("unknown annotation update action")),
         }
     }
 
@@ -330,15 +387,24 @@ pub fn encode_annotation_updates(actions: &[AnnotationUpdateAction]) -> Vec<u8> 
 }
 
 /// Ordered per-world annotation store preserving insertion order.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct WorldAnnotations {
     entries: Vec<(Uuid, AnnotationData)>,
+    /// Running sum of `1 + 16 + data.encoded_len()` across all stored entries.
+    entries_sync_bytes: usize,
+}
+
+impl Default for WorldAnnotations {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl WorldAnnotations {
     pub const fn new() -> Self {
         Self {
             entries: Vec::new(),
+            entries_sync_bytes: 0,
         }
     }
 
@@ -350,48 +416,54 @@ impl WorldAnnotations {
         self.entries.is_empty()
     }
 
+    fn full_sync_len(&self) -> usize {
+        varint_len((self.entries.len() + 1) as i32) + 1 + self.entries_sync_bytes
+    }
+
     /// Applies incoming annotation actions and returns `true` if any stored annotation changed.
     ///
     /// Enforces [`MAX_ANNOTATIONS_PER_WORLD`] and [`MAX_ANNOTATION_SYNC_BYTES`] so world sync
     /// payloads never exceed Minecraft's 1 MiB S2C custom-payload limit.
     ///
-    /// Time complexity: O(a * n) where `a` is actions and `n` is stored annotations.
+    /// Time complexity: O(a * n) where `a` is actions and `n` is stored annotations (zero
+    /// serialization allocations).
     pub fn apply(&mut self, actions: &[AnnotationUpdateAction]) -> bool {
         let mut dirty = false;
-        let mut approx_bytes = self.encode_full_sync().len();
         for action in actions {
             match action {
                 AnnotationUpdateAction::Create { uuid, data } => {
-                    let mut encoded = BufWriter::new();
-                    data.write(&mut encoded);
-                    let entry_bytes = 1 + 16 + encoded.len();
+                    let entry_bytes = 1 + 16 + data.encoded_len();
+                    let cur_len = self.entries.len();
                     if let Some((_, existing)) = self.entries.iter_mut().find(|(id, _)| id == uuid)
                     {
-                        let mut old = BufWriter::new();
-                        existing.write(&mut old);
-                        let old_bytes = 1 + 16 + old.len();
-                        let next_bytes = approx_bytes
+                        let old_bytes = 1 + 16 + existing.encoded_len();
+                        let next_entries_bytes = self
+                            .entries_sync_bytes
                             .saturating_sub(old_bytes)
                             .saturating_add(entry_bytes);
-                        if next_bytes <= MAX_ANNOTATION_SYNC_BYTES {
+                        let next_total =
+                            varint_len((cur_len + 1) as i32) + 1 + next_entries_bytes;
+                        if next_total <= MAX_ANNOTATION_SYNC_BYTES {
                             *existing = data.clone();
-                            approx_bytes = next_bytes;
+                            self.entries_sync_bytes = next_entries_bytes;
                             dirty = true;
                         }
-                    } else if self.entries.len() < MAX_ANNOTATIONS_PER_WORLD
-                        && approx_bytes.saturating_add(entry_bytes) <= MAX_ANNOTATION_SYNC_BYTES
-                    {
-                        self.entries.push((*uuid, data.clone()));
-                        approx_bytes = approx_bytes.saturating_add(entry_bytes);
-                        dirty = true;
+                    } else if cur_len < MAX_ANNOTATIONS_PER_WORLD {
+                        let next_entries_bytes = self.entries_sync_bytes.saturating_add(entry_bytes);
+                        let next_total =
+                            varint_len((cur_len + 2) as i32) + 1 + next_entries_bytes;
+                        if next_total <= MAX_ANNOTATION_SYNC_BYTES {
+                            self.entries.push((*uuid, data.clone()));
+                            self.entries_sync_bytes = next_entries_bytes;
+                            dirty = true;
+                        }
                     }
                 }
                 AnnotationUpdateAction::Delete { uuid } => {
                     if let Some(idx) = self.entries.iter().position(|(id, _)| id == uuid) {
                         let (_, removed) = self.entries.remove(idx);
-                        let mut old = BufWriter::new();
-                        removed.write(&mut old);
-                        approx_bytes = approx_bytes.saturating_sub(1 + 16 + old.len());
+                        let old_bytes = 1 + 16 + removed.encoded_len();
+                        self.entries_sync_bytes = self.entries_sync_bytes.saturating_sub(old_bytes);
                         dirty = true;
                     }
                 }
@@ -405,7 +477,7 @@ impl WorldAnnotations {
                 AnnotationUpdateAction::ClearAll => {
                     if !self.entries.is_empty() {
                         self.entries.clear();
-                        approx_bytes = 6;
+                        self.entries_sync_bytes = 0;
                         dirty = true;
                     }
                 }
@@ -425,7 +497,7 @@ impl WorldAnnotations {
     ///
     /// Time complexity: O(n) in stored annotations `n`.
     pub fn encode_full_sync(&self) -> Vec<u8> {
-        let mut w = BufWriter::new();
+        let mut w = BufWriter::with_capacity(self.full_sync_len());
         w.write_varint((self.entries.len() + 1) as i32);
         w.write_u8(3); // ClearAll
         for (uuid, data) in &self.entries {
@@ -440,7 +512,7 @@ impl WorldAnnotations {
     ///
     /// Time complexity: O(n) in stored annotations `n`.
     pub fn save_bytes(&self) -> Vec<u8> {
-        let mut w = BufWriter::new();
+        let mut w = BufWriter::with_capacity(10 + self.entries_sync_bytes);
         w.write_bytes(&ANNOTATIONS_FILE_MAGIC);
         w.write_u8(ANNOTATIONS_FILE_VERSION);
         w.write_list(&self.entries, |buf, (uuid, data)| {
@@ -457,21 +529,25 @@ impl WorldAnnotations {
         let mut r = BufReader::new(bytes);
         let magic = r.read_bytes(4)?;
         if magic != ANNOTATIONS_FILE_MAGIC {
-            return Err(ProtocolError::InvalidData(
-                "invalid annotation file magic".into(),
-            ));
+            return Err(ProtocolError::InvalidData("invalid annotation file magic"));
         }
         let version = r.read_u8()?;
         if version != ANNOTATIONS_FILE_VERSION {
-            return Err(ProtocolError::InvalidData(format!(
-                "unsupported annotation file version: {version}"
-            )));
+            return Err(ProtocolError::InvalidData(
+                "unsupported annotation file version",
+            ));
         }
         let entries = r.read_list(100_000, |buf| {
             let uuid = buf.read_uuid()?;
             let data = AnnotationData::read(buf, 2 * 1024 * 1024)?;
             Ok((uuid, data))
         })?;
-        Ok(Self { entries })
+        let entries_sync_bytes = entries
+            .iter()
+            .fold(0usize, |acc, (_, d)| acc.saturating_add(1 + 16 + d.encoded_len()));
+        Ok(Self {
+            entries,
+            entries_sync_bytes,
+        })
     }
 }

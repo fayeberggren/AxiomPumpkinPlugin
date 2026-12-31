@@ -28,7 +28,7 @@ use crate::permissions::AxiomPermission;
 use crate::plugin::handlers::handle_custom_payload;
 use crate::plugin::state::{
     PluginState, compute_player_restrictions, player_has_axiom_perm, send_payload,
-    send_restrictions, send_world_properties, wit_to_uuid,
+    send_restrictions, send_world_properties, uuid_to_wit, wit_to_uuid,
 };
 use crate::protocol::{
     API_VERSION, PROTOCOL_VERSION,
@@ -109,34 +109,34 @@ fn next_handshake_id() -> i64 {
 
 /// 1-tick task: refills dispatch send buckets for active players and sends incremental updates.
 ///
-/// Time complexity: O(N) in the number of online players `N`.
+/// Returns immediately with zero WIT host calls when no active Axiom sessions need a refill.
+///
+/// Time complexity: O(S) in tracked session count `S` plus O(U) WIT lookups for refilled sessions `U`.
 async fn tick_rate_limits(state: &Arc<Mutex<PluginState>>, server: &Server) {
-    let players = server.get_all_players();
-    if players.is_empty() {
-        return;
-    }
-
-    let mut updates: Vec<(pumpkin_plugin_api::Player, i32, i32)> = Vec::new();
+    let mut due: Vec<(crate::protocol::Uuid, i32, i32)> = Vec::new();
     {
         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-        for player in players {
-            let uuid = wit_to_uuid(player.get_id());
-            if let Some(session) = st.session_mut(&uuid)
-                && session.active
+        for (uuid, session) in &mut st.sessions {
+            if session.active
                 && let Some((add, max)) = session.rate_limiter.tick()
             {
-                updates.push((player, add, max));
+                due.push((*uuid, add, max));
             }
         }
     }
+    if due.is_empty() {
+        return;
+    }
 
-    for (player, add, max) in updates {
-        send_payload(
-            &player,
-            s2c::UPDATE_AVAILABLE_DISPATCH_SENDS,
-            encode_s2c_update_dispatch_sends(add, max),
-        )
-        .await;
+    for (uuid, add, max) in due {
+        if let Some(player) = server.get_player_by_uuid(uuid_to_wit(uuid)) {
+            send_payload(
+                &player,
+                s2c::UPDATE_AVAILABLE_DISPATCH_SENDS,
+                encode_s2c_update_dispatch_sends(add, max),
+            )
+            .await;
+        }
     }
 }
 
@@ -146,6 +146,12 @@ async fn tick_rate_limits(state: &Arc<Mutex<PluginState>>, server: &Server) {
 /// Time complexity: O(N * P) in online players `N` and Axiom permission count `P`.
 async fn tick_handshakes_and_restrictions(state: &Arc<Mutex<PluginState>>, server: &Server) {
     let players = server.get_all_players();
+    if players.is_empty() {
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        st.sessions.clear();
+        return;
+    }
+
     let mut online_uuids: Vec<crate::protocol::Uuid> =
         players.iter().map(|p| wit_to_uuid(p.get_id())).collect();
     crate::sort_slice(&mut online_uuids);
@@ -176,11 +182,7 @@ async fn tick_handshakes_and_restrictions(state: &Arc<Mutex<PluginState>>, serve
             None
         };
 
-        let still_online = server
-            .get_all_players()
-            .iter()
-            .any(|p| wit_to_uuid(p.get_id()) == uuid);
-        if !still_online {
+        if server.get_player_by_uuid(uuid_to_wit(uuid)).is_none() {
             let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
             st.remove_session(&uuid);
             continue;

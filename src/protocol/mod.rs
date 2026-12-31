@@ -88,7 +88,7 @@ pub mod s2c {
     pub const REGISTER_CUSTOM_ITEMS: &str = "axiom:register_custom_items";
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProtocolError {
     UnexpectedEof,
     VarIntTooLong,
@@ -99,20 +99,20 @@ pub enum ProtocolError {
         max: usize,
     },
     TrailingBytes(usize),
-    InvalidData(String),
+    InvalidData(&'static str),
 }
 
 impl fmt::Display for ProtocolError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnexpectedEof => write!(f, "unexpected end of buffer"),
-            Self::VarIntTooLong => write!(f, "varint exceeded 5 bytes"),
-            Self::InvalidUtf8 => write!(f, "invalid UTF-8 string"),
+            Self::UnexpectedEof => f.write_str("unexpected end of buffer"),
+            Self::VarIntTooLong => f.write_str("varint exceeded 5 bytes"),
+            Self::InvalidUtf8 => f.write_str("invalid UTF-8 string"),
             Self::LimitExceeded { what, count, max } => {
                 write!(f, "{what} size {count} exceeds limit {max}")
             }
             Self::TrailingBytes(n) => write!(f, "{n} unread trailing bytes in packet"),
-            Self::InvalidData(msg) => write!(f, "{msg}"),
+            Self::InvalidData(msg) => f.write_str(msg),
         }
     }
 }
@@ -344,9 +344,7 @@ impl<'a> BufReader<'a> {
     pub fn read_varint_usize(&mut self, what: &'static str, max: usize) -> ProtoResult<usize> {
         let raw = self.read_varint()?;
         if raw < 0 {
-            return Err(ProtocolError::InvalidData(format!(
-                "negative {what} length: {raw}"
-            )));
+            return Err(ProtocolError::InvalidData("negative length prefix"));
         }
         let count = raw as usize;
         if count > max {
@@ -380,9 +378,7 @@ impl<'a> BufReader<'a> {
         let block_pos = self.read_block_pos()?;
         let dir_raw = self.read_varint()?;
         if !(0..=5).contains(&dir_raw) {
-            return Err(ProtocolError::InvalidData(format!(
-                "invalid block hit direction: {dir_raw}"
-            )));
+            return Err(ProtocolError::InvalidData("invalid block hit direction"));
         }
         let direction = dir_raw as u8;
         let click_x = self.read_f32()?;
@@ -418,6 +414,23 @@ impl<'a> BufReader<'a> {
     }
 }
 
+/// Encoded byte length of a Minecraft 32-bit LEB128 VarInt (`1..=5`).
+#[inline]
+pub const fn varint_len(v: i32) -> usize {
+    let x = v as u32;
+    if x < (1 << 7) {
+        1
+    } else if x < (1 << 14) {
+        2
+    } else if x < (1 << 21) {
+        3
+    } else if x < (1 << 28) {
+        4
+    } else {
+        5
+    }
+}
+
 /// Growable big-endian Minecraft `FriendlyByteBuf` encoder.
 #[derive(Debug, Default, Clone)]
 pub struct BufWriter {
@@ -447,8 +460,20 @@ impl BufWriter {
         self.buf.clear();
     }
 
+    pub fn truncate(&mut self, len: usize) {
+        self.buf.truncate(len);
+    }
+
+    pub fn reserve(&mut self, additional: usize) {
+        self.buf.reserve(additional);
+    }
+
     pub fn as_slice(&self) -> &[u8] {
         &self.buf
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.buf
     }
 
     pub fn into_bytes(self) -> Vec<u8> {

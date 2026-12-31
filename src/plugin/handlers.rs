@@ -90,7 +90,7 @@ fn resolve_allowed_world(
     player: &Player,
     dimension: &str,
 ) -> Option<World> {
-    let world = find_world_by_dimension(player, server.get_all_worlds(), dimension)?;
+    let world = find_world_by_dimension(player, server, dimension)?;
     is_world_allowed(state, &world).then_some(world)
 }
 
@@ -140,13 +140,24 @@ impl StateBoolCache {
     }
 }
 
-/// Tiny sorted `Vec<i64>` set (avoids `HashSet`/`BTreeSet` monomorphisation).
-fn sorted_i64_insert(set: &mut Vec<i64>, val: i64) -> bool {
-    match set.binary_search(&val) {
-        Ok(_) => false,
-        Err(i) => {
-            set.insert(i, val);
-            true
+/// Tiny sorted `Vec<(u16, Option<&'static str>)>` cache mapping block state ID to block entity ID.
+struct StateBeIdCache(Vec<(u16, Option<&'static str>)>);
+
+impl StateBeIdCache {
+    const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    /// Time complexity: O(log n) lookup, O(n) on cache miss.
+    fn get_or_insert(&mut self, state_id: u16) -> Option<&'static str> {
+        match self.0.binary_search_by_key(&state_id, |&(k, _)| k) {
+            Ok(i) => self.0[i].1,
+            Err(i) => {
+                let val = block_state_to_info(state_id)
+                    .and_then(|info| block_entity_id_for_block(&info.name));
+                self.0.insert(i, (state_id, val));
+                val
+            }
         }
     }
 }
@@ -464,12 +475,13 @@ async fn handle_hello(state: &Arc<Mutex<PluginState>>, player: &Player, data: &[
     }
 
     let world = player.get_world();
-    let world_allowed = is_world_allowed(state, &world);
+    let world_name = world.get_name();
+    let world_allowed = lock_state(state).config.is_world_allowed(&world_name);
     send_world_properties(player, &world, world_props_enabled && world_allowed).await;
 
     if annotations_enabled && world_allowed {
         let sync_bytes = lock_state(state)
-            .get_or_load_annotations(&world.get_name())
+            .get_or_load_annotations(&world_name)
             .encode_full_sync();
         send_payload(player, s2c::ANNOTATION_UPDATE, sync_bytes).await;
     }
@@ -763,8 +775,7 @@ async fn handle_set_buffer(
         return Ok(());
     }
 
-    let worlds = server.get_all_worlds();
-    let Some(world) = find_world_by_dimension(player, worlds, &pkt.dimension) else {
+    let Some(world) = find_world_by_dimension(player, server, &pkt.dimension) else {
         return Ok(());
     };
     let player_uuid = wit_to_uuid(player.get_id());
@@ -816,6 +827,8 @@ async fn handle_set_buffer(
                 ));
             }
             let mut disallowed = DisallowedBlockCache::new(state);
+            let mut be_id_cache = StateBeIdCache::new();
+            let mut nbt_buf = BufWriter::new();
             for sec in sections {
                 let base_x = sec.section_pos.x << 4;
                 let base_y = sec.section_pos.y << 4;
@@ -947,10 +960,7 @@ async fn handle_set_buffer(
                         if disallowed.is_disallowed(state, state_id) {
                             continue;
                         }
-                        let Some(info) = block_state_to_info(state_id) else {
-                            continue;
-                        };
-                        let Some(be_id) = block_entity_id_for_block(&info.name) else {
+                        let Some(be_id) = be_id_cache.get_or_insert(state_id) else {
                             continue;
                         };
                         let Ok(mut nbt) = compressed_be.decompress(max_nbt_bytes) else {
@@ -961,15 +971,15 @@ async fn handle_set_buffer(
                         nbt.insert("y", NbtTag::Int(abs_y));
                         nbt.insert("z", NbtTag::Int(abs_z));
 
-                        let mut w = BufWriter::new();
-                        write_unnamed_compound(&mut w, Some(&nbt));
+                        nbt_buf.clear();
+                        write_unnamed_compound(&mut nbt_buf, Some(&nbt));
                         let _ = world.set_block_entity_nbt(
                             WitBlockPos {
                                 x: abs_x,
                                 y: abs_y,
                                 z: abs_z,
                             },
-                            &w.into_bytes(),
+                            nbt_buf.as_slice(),
                         );
                     }
                 }
@@ -1188,21 +1198,28 @@ async fn handle_request_chunk_data(
     let player_cz = (pz.floor() as i32) >> 4;
 
     let mut out_bes: Vec<(BlockPos, CompressedBlockEntity)> = Vec::new();
-    let mut seen_bes: Vec<i64> = Vec::new();
+    let mut explicit_be_keys: Vec<i64> = Vec::new();
 
-    if can_req_be {
+    if can_req_be && !pkt.block_entities.is_empty() {
+        explicit_be_keys.reserve(pkt.block_entities.len());
         for pos in &pkt.block_entities {
-            if pos.y < min_y || pos.y >= max_y || !sorted_i64_insert(&mut seen_bes, pos.as_long()) {
-                continue;
+            if pos.y >= min_y && pos.y < max_y {
+                explicit_be_keys.push(pos.as_long());
             }
-            if let Some(be) = read_compressed_be(&world, *pos, max_nbt_bytes) {
-                out_bes.push((*pos, be));
+        }
+        crate::sort_slice(&mut explicit_be_keys);
+        explicit_be_keys.dedup();
+        for &packed in &explicit_be_keys {
+            let pos = BlockPos::from_long(packed);
+            if let Some(be) = read_compressed_be(&world, pos, max_nbt_bytes) {
+                out_bes.push((pos, be));
             }
         }
     }
 
     let mut out_sections: Vec<(BlockPos, Option<PalettedSection>)> = Vec::new();
     let mut be_state_cache = StateBoolCache::new();
+    let mut seen_section_keys: Vec<i64> = Vec::new();
     if can_req_chunk {
         for sec_pos in &pkt.sections {
             let base_x = sec_pos.x << 4;
@@ -1227,8 +1244,22 @@ async fn handle_request_chunk_data(
                 continue;
             }
 
-            let mut entries = Vec::with_capacity(BLOCK_SECTION_SIZE);
-            let mut any_non_air = false;
+            let sec_key = sec_pos.as_long();
+            let scan_be_in_section = pkt.send_block_entities_in_chunks
+                && can_req_be
+                && match seen_section_keys.binary_search(&sec_key) {
+                    Ok(_) => false,
+                    Err(i) => {
+                        seen_section_keys.insert(i, sec_key);
+                        true
+                    }
+                };
+
+            // Defer allocating the 4096-entry Vec until a non-air block is encountered.
+            let mut entries: Option<Vec<u32>> = None;
+            let mut first_non_air = 0u32;
+            let mut all_same = true;
+            let mut idx = 0usize;
             for y in 0..16i32 {
                 let abs_y = base_y + y;
                 for z in 0..16i32 {
@@ -1236,32 +1267,51 @@ async fn handle_request_chunk_data(
                         let abs_pos = BlockPos::new(base_x + x, abs_y, base_z + z);
                         // Read through `World` rather than `ChunkHandle` so concurrent unload cannot trap.
                         let id = world.get_block_state_id(wit_pos(abs_pos));
-                        entries.push(u32::from(id));
                         if id != 0 {
-                            any_non_air = true;
-                            if pkt.send_block_entities_in_chunks && can_req_be {
+                            let id_u32 = u32::from(id);
+                            if entries.is_none() {
+                                let mut v = vec![0u32; BLOCK_SECTION_SIZE];
+                                v[idx] = id_u32;
+                                entries = Some(v);
+                                first_non_air = id_u32;
+                                all_same = idx == 0;
+                            } else if let Some(ref mut v) = entries {
+                                v[idx] = id_u32;
+                                if id_u32 != first_non_air {
+                                    all_same = false;
+                                }
+                            }
+                            if scan_be_in_section {
                                 let is_be = be_state_cache.get_or_insert_with(id, || {
                                     block_state_to_info(id).is_some_and(|info| {
                                         block_entity_id_for_block(&info.name).is_some()
                                     })
                                 });
                                 if is_be
-                                    && sorted_i64_insert(&mut seen_bes, abs_pos.as_long())
+                                    && explicit_be_keys.binary_search(&abs_pos.as_long()).is_err()
                                     && let Some(be) =
                                         read_compressed_be(&world, abs_pos, max_nbt_bytes)
                                 {
                                     out_bes.push((abs_pos, be));
                                 }
                             }
+                        } else if entries.is_some() {
+                            all_same = false;
                         }
+                        idx += 1;
                     }
                 }
             }
 
-            if any_non_air {
-                out_sections.push((*sec_pos, Some(PalettedSection::from_dense(entries))));
-            } else {
-                out_sections.push((*sec_pos, None));
+            match entries {
+                Some(_) if all_same => {
+                    out_sections.push((
+                        *sec_pos,
+                        Some(PalettedSection::filled(BLOCK_SECTION_SIZE, first_non_air)),
+                    ));
+                }
+                Some(v) => out_sections.push((*sec_pos, Some(PalettedSection::Dense(v)))),
+                None => out_sections.push((*sec_pos, None)),
             }
         }
     }
@@ -1287,10 +1337,7 @@ fn read_compressed_be(
     let raw_nbt = world.get_block_entity_nbt(wit_pos(pos))?;
     let mut r = BufReader::new(&raw_nbt);
     let mut compound = read_unnamed_compound(&mut r, max_nbt_bytes).ok()??;
-    compound.remove("x");
-    compound.remove("y");
-    compound.remove("z");
-    compound.remove("id");
+    compound.retain(|k, _| !matches!(k, "x" | "y" | "z" | "id"));
     Some(CompressedBlockEntity::compress(&compound))
 }
 
@@ -1673,13 +1720,11 @@ async fn handle_annotation_update(
 
     let (active_uuids, save_snapshot) = {
         let mut st = lock_state(state);
-        let dirty = st.get_or_load_annotations(&world_name).apply(&actions);
-        let snapshot = dirty.then(|| {
-            (
-                st.data_folder.clone(),
-                st.get_or_load_annotations(&world_name).save_bytes(),
-            )
-        });
+        let save_bytes = {
+            let store = st.get_or_load_annotations(&world_name);
+            store.apply(&actions).then(|| store.save_bytes())
+        };
+        let snapshot = save_bytes.map(|bytes| (st.data_folder.clone(), bytes));
         let uuids = st
             .sessions
             .iter()
@@ -1691,10 +1736,20 @@ async fn handle_annotation_update(
         save_world_annotations_bytes(&data_folder, &world_name, &bytes);
     }
 
-    let broadcast = encode_annotation_updates(&actions);
-    for p in get_world_players(world) {
-        if active_uuids.binary_search(&wit_to_uuid(p.get_id())).is_ok() {
-            send_payload(&p, s2c::ANNOTATION_UPDATE, broadcast.clone()).await;
+    let recipients: Vec<Player> = get_world_players(world)
+        .into_iter()
+        .filter(|p| active_uuids.binary_search(&wit_to_uuid(p.get_id())).is_ok())
+        .collect();
+    if !recipients.is_empty() {
+        let mut broadcast = Some(encode_annotation_updates(&actions));
+        let last = recipients.len() - 1;
+        for (i, p) in recipients.into_iter().enumerate() {
+            let payload = if i == last {
+                broadcast.take().unwrap_or_default()
+            } else {
+                broadcast.as_ref().cloned().unwrap_or_default()
+            };
+            send_payload(&p, s2c::ANNOTATION_UPDATE, payload).await;
         }
     }
     Ok(())
@@ -1731,25 +1786,42 @@ async fn handle_upload_blueprint(
     };
 
     let max_nbt = lock_state(state).config.nbt_accounter_limit();
+    let mut desc_cache: Vec<(u32, BlockStateDesc)> = Vec::new();
     let encoded = encode_bp_file(
         &bp,
         |state_id| {
-            if (state_id as usize) >= max_block_state_id {
+            if let Ok(i) = desc_cache.binary_search_by_key(&state_id, |&(k, _)| k) {
+                let d = &desc_cache[i].1;
                 return BlockStateDesc {
-                    name: "minecraft:void_air".into(),
-                    properties: Vec::new(),
+                    name: d.name.clone(),
+                    properties: d.properties.clone(),
                 };
             }
-            match u16::try_from(state_id).ok().and_then(block_state_to_info) {
-                Some(info) => BlockStateDesc {
-                    name: info.name,
-                    properties: info.properties,
-                },
-                None => BlockStateDesc {
+            let desc = if (state_id as usize) >= max_block_state_id {
+                BlockStateDesc {
                     name: "minecraft:void_air".into(),
                     properties: Vec::new(),
-                },
+                }
+            } else {
+                match u16::try_from(state_id).ok().and_then(block_state_to_info) {
+                    Some(info) => BlockStateDesc {
+                        name: info.name,
+                        properties: info.properties,
+                    },
+                    None => BlockStateDesc {
+                        name: "minecraft:void_air".into(),
+                        properties: Vec::new(),
+                    },
+                }
+            };
+            let ret = BlockStateDesc {
+                name: desc.name.clone(),
+                properties: desc.properties.clone(),
+            };
+            if let Err(ins) = desc_cache.binary_search_by_key(&state_id, |&(k, _)| k) {
+                desc_cache.insert(ins, (state_id, desc));
             }
+            ret
         },
         max_nbt,
     )
@@ -1811,9 +1883,28 @@ async fn handle_request_blueprint(
         return Ok(());
     };
 
+    let mut resolve_cache: Vec<(BlockStateDesc, Option<u32>)> = Vec::new();
     let bp = decode_bp_file(
         &bytes,
-        |name, props| resolve_block_state_any(name, props).map(u32::from),
+        |name, props| {
+            if let Some((_, cached)) = resolve_cache
+                .iter()
+                .find(|(d, _)| d.name == name && d.properties.as_slice() == props)
+            {
+                return *cached;
+            }
+            let resolved = resolve_block_state_any(name, props).map(u32::from);
+            if resolve_cache.len() < 256 {
+                resolve_cache.push((
+                    BlockStateDesc {
+                        name: name.to_owned(),
+                        properties: props.to_vec(),
+                    },
+                    resolved,
+                ));
+            }
+            resolved
+        },
         void_air_id,
         structure_void_id,
         max_nbt,

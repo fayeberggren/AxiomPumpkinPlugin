@@ -29,8 +29,30 @@ pub fn pack_paletted_longs(values: &[u32], bits: u8, mut emit: impl FnMut(u64)) 
     let bits_usize = usize::from(bits);
     for chunk in values.chunks(values_per_long) {
         let mut word = 0u64;
-        for (slot, &val) in chunk.iter().enumerate() {
-            word |= u64::from(val) << (slot * bits_usize);
+        let mut shift = 0usize;
+        for &val in chunk {
+            word |= u64::from(val) << shift;
+            shift += bits_usize;
+        }
+        emit(word);
+    }
+}
+
+/// Packs `u8` indirect palette indices into Minecraft 1.16+ non-spanning 64-bit words.
+///
+/// Time complexity: O(n) in `values.len()`.
+fn pack_paletted_longs_u8(values: &[u8], bits: u8, mut emit: impl FnMut(u64)) {
+    if bits == 0 || bits > 8 {
+        return;
+    }
+    let values_per_long = 64 / usize::from(bits);
+    let bits_usize = usize::from(bits);
+    for chunk in values.chunks(values_per_long) {
+        let mut word = 0u64;
+        let mut shift = 0usize;
+        for &val in chunk {
+            word |= u64::from(val) << shift;
+            shift += bits_usize;
         }
         emit(word);
     }
@@ -47,9 +69,7 @@ pub fn unpack_paletted_longs(
     mut resolve: impl FnMut(u32) -> ProtoResult<u32>,
 ) -> ProtoResult<Vec<u32>> {
     if bits == 0 || bits > 32 {
-        return Err(ProtocolError::InvalidData(format!(
-            "invalid palette bits per entry: {bits}"
-        )));
+        return Err(ProtocolError::InvalidData("invalid palette bits per entry"));
     }
     let values_per_long = 64 / usize::from(bits);
     let bits_usize = usize::from(bits);
@@ -59,9 +79,11 @@ pub fn unpack_paletted_longs(
     for word_res in words {
         let word = word_res?;
         let take = (entry_count - entries.len()).min(values_per_long);
-        for slot in 0..take {
-            let raw_val = ((word >> (slot * bits_usize)) & mask) as u32;
+        let mut shift = 0usize;
+        for _ in 0..take {
+            let raw_val = ((word >> shift) & mask) as u32;
             entries.push(resolve(raw_val)?);
+            shift += bits_usize;
         }
         if entries.len() == entry_count {
             break;
@@ -202,9 +224,7 @@ fn read_paletted_container(
     if raw_bits == 0 {
         let single_id = reader.read_varint()?;
         if single_id < 0 || (single_id as usize) >= max_valid_id {
-            return Err(ProtocolError::InvalidData(format!(
-                "single palette id {single_id} out of range 0..{max_valid_id}"
-            )));
+            return Err(ProtocolError::InvalidData("single palette id out of range"));
         }
         return Ok(PalettedSection::Single {
             value: single_id as u32,
@@ -218,9 +238,7 @@ fn read_paletted_container(
         for _ in 0..palette_len {
             let id = reader.read_varint()?;
             if id < 0 || (id as usize) >= max_valid_id {
-                return Err(ProtocolError::InvalidData(format!(
-                    "palette entry id {id} out of range 0..{max_valid_id}"
-                )));
+                return Err(ProtocolError::InvalidData("palette entry id out of range"));
             }
             palette.push(id as u32);
         }
@@ -235,41 +253,54 @@ fn read_paletted_container(
     };
 
     if bits == 0 || bits > 32 {
-        return Err(ProtocolError::InvalidData(format!(
-            "invalid palette bits per entry: {bits}"
-        )));
+        return Err(ProtocolError::InvalidData("invalid palette bits per entry"));
     }
 
     let values_per_long = 64 / usize::from(bits);
     let long_count = entry_count.div_ceil(values_per_long);
+    let mut first_val: Option<u32> = None;
+    let mut all_same = true;
     let entries = unpack_paletted_longs(
         (0..long_count).map(|_| reader.read_u64()),
         entry_count,
         bits,
-        |raw_val| match &palette {
-            Some(pal) => pal.get(raw_val as usize).copied().ok_or_else(|| {
-                ProtocolError::InvalidData(format!(
-                    "palette index {raw_val} out of bounds (len {})",
-                    pal.len()
-                ))
-            }),
-            None => {
-                if (raw_val as usize) >= max_valid_id {
-                    return Err(ProtocolError::InvalidData(format!(
-                        "direct palette id {raw_val} out of range 0..{max_valid_id}"
-                    )));
+        |raw_val| {
+            let resolved = match &palette {
+                Some(pal) => pal
+                    .get(raw_val as usize)
+                    .copied()
+                    .ok_or(ProtocolError::InvalidData("palette index out of bounds"))?,
+                None => {
+                    if (raw_val as usize) >= max_valid_id {
+                        return Err(ProtocolError::InvalidData("direct palette id out of range"));
+                    }
+                    raw_val
                 }
-                Ok(raw_val)
+            };
+            match first_val {
+                Some(f) if f != resolved => all_same = false,
+                None => first_val = Some(resolved),
+                _ => {}
             }
+            Ok(resolved)
         },
     )?;
 
-    Ok(PalettedSection::from_dense(entries))
+    if all_same && let Some(value) = first_val {
+        return Ok(PalettedSection::Single {
+            value,
+            len: entries.len(),
+        });
+    }
+    Ok(PalettedSection::Dense(entries))
 }
 
 /// Encodes a Minecraft 1.21.5+ / 26.4 `PalettedContainer` without a `dataArrayLength` VarInt prefix.
 ///
-/// Time complexity: O(1) for `Single`, O(entry_count) amortized for `Dense`.
+/// Uses a stack-allocated 512-slot open-addressed index table for O(entry_count) indirect
+/// palette deduplication with zero heap allocation for mapped indices.
+///
+/// Time complexity: O(1) for `Single`, O(entry_count) for `Dense`.
 fn write_paletted_container(
     writer: &mut BufWriter,
     section: &PalettedSection,
@@ -286,59 +317,72 @@ fn write_paletted_container(
         PalettedSection::Dense(entries) => entries.as_slice(),
     };
 
-    let Some(&first) = entries.first() else {
+    if entries.is_empty() {
         writer.write_u8(0);
         writer.write_varint(0);
         return;
-    };
-    if entries.iter().all(|&v| v == first) {
-        writer.write_u8(0);
-        writer.write_varint(first as i32);
-        return;
     }
 
-    let max_indirect_entries = 1usize << max_indirect_bits;
-    let mut palette: Vec<u32> = Vec::new();
-    let mut mapped = Vec::with_capacity(entries.len());
-    let mut use_direct = false;
-    let mut last: Option<(u32, u32)> = None;
+    // max_indirect_bits is 8 (blocks, <= 256) or 3 (biomes, <= 8); load factor <= 0.5 in 512 slots.
+    const TABLE_SIZE: usize = 512;
+    const TABLE_MASK: usize = TABLE_SIZE - 1;
+    let max_indirect_entries = (1usize << max_indirect_bits).min(256);
 
-    for &val in entries {
-        let pal_idx = if let Some((lv, li)) = last
-            && lv == val
-        {
-            li
-        } else if let Some(pos) = palette.iter().position(|&x| x == val) {
-            let idx = pos as u32;
-            last = Some((val, idx));
-            idx
-        } else {
-            if palette.len() >= max_indirect_entries {
-                use_direct = true;
+    let mut palette = [0u32; 256];
+    let mut palette_len = 0usize;
+    let mut ht_keys = [0u32; TABLE_SIZE];
+    let mut ht_vals = [u16::MAX; TABLE_SIZE];
+    let mut mapped = [0u8; BLOCK_SECTION_SIZE];
+    let mut use_direct = entries.len() > BLOCK_SECTION_SIZE;
+
+    if !use_direct {
+        for (i, &val) in entries.iter().enumerate() {
+            let mut slot = ((val.wrapping_mul(0x9E37_79B1)) >> 23) as usize & TABLE_MASK;
+            let pal_idx = loop {
+                let existing = ht_vals[slot];
+                if existing == u16::MAX {
+                    if palette_len >= max_indirect_entries {
+                        use_direct = true;
+                        break 0u8;
+                    }
+                    let idx = palette_len as u8;
+                    palette[palette_len] = val;
+                    palette_len += 1;
+                    ht_keys[slot] = val;
+                    ht_vals[slot] = u16::from(idx);
+                    break idx;
+                }
+                if ht_keys[slot] == val {
+                    break existing as u8;
+                }
+                slot = (slot + 1) & TABLE_MASK;
+            };
+            if use_direct {
                 break;
             }
-            let idx = palette.len() as u32;
-            palette.push(val);
-            last = Some((val, idx));
-            idx
-        };
-        mapped.push(pal_idx);
-    }
-
-    let bits = if use_direct {
-        direct_bits.max(1)
-    } else {
-        ceil_log2(palette.len()).max(min_indirect_bits)
-    };
-
-    writer.write_u8(bits);
-    if !use_direct {
-        writer.write_varint(palette.len() as i32);
-        for &id in &palette {
-            writer.write_varint(id as i32);
+            mapped[i] = pal_idx;
         }
     }
 
-    let to_pack = if use_direct { entries } else { &mapped };
-    pack_paletted_longs(to_pack, bits, |word| writer.write_u64(word));
+    if !use_direct && palette_len == 1 {
+        writer.write_u8(0);
+        writer.write_varint(palette[0] as i32);
+        return;
+    }
+
+    if use_direct {
+        let bits = direct_bits.max(1);
+        writer.write_u8(bits);
+        pack_paletted_longs(entries, bits, |word| writer.write_u64(word));
+    } else {
+        let bits = ceil_log2(palette_len).max(min_indirect_bits);
+        writer.write_u8(bits);
+        writer.write_varint(palette_len as i32);
+        for &id in &palette[..palette_len] {
+            writer.write_varint(id as i32);
+        }
+        pack_paletted_longs_u8(&mapped[..entries.len()], bits, |word| {
+            writer.write_u64(word);
+        });
+    }
 }

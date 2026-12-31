@@ -141,13 +141,20 @@ define_permissions! {
 }
 
 impl AxiomPermission {
+    /// Writes `"axiom-pumpkin-plugin:<node>"` into `buf` without extra heap allocations.
+    pub fn pumpkin_node_into(self, buf: &mut String) -> &str {
+        const PREFIX: &str = "axiom-pumpkin-plugin:";
+        buf.clear();
+        buf.push_str(PREFIX);
+        buf.push_str(self.node());
+        buf.as_str()
+    }
+
     /// Pumpkin plugin-namespaced permission node (`"axiom-pumpkin-plugin:<node>"`), required by
     /// Pumpkin's `Context::register_permission`.
     pub fn pumpkin_node(self) -> String {
-        let node = self.node();
-        let mut out = String::with_capacity("axiom-pumpkin-plugin:".len() + node.len());
-        out.push_str("axiom-pumpkin-plugin:");
-        out.push_str(node);
+        let mut out = String::with_capacity("axiom-pumpkin-plugin:".len() + self.node().len());
+        self.pumpkin_node_into(&mut out);
         out
     }
 
@@ -226,8 +233,8 @@ pub fn evaluate_permission(
 /// Computed `axiom:restrictions` permission sets for a player.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestrictionSnapshot {
-    pub allowed: Vec<String>,
-    pub denied: Vec<String>,
+    pub allowed: Vec<&'static str>,
+    pub denied: Vec<&'static str>,
     pub infinite_reach_limit: i32,
 }
 
@@ -247,7 +254,7 @@ pub fn build_restriction_snapshot(
 
     let has_all = evaluate_permission(AxiomPermission::All, explicit, is_op);
     if has_all {
-        allowed.push(AxiomPermission::All.wire_name().to_owned());
+        allowed.push(AxiomPermission::All.wire_name());
     }
     for &perm in AxiomPermission::ALL_VARIANTS {
         if perm == AxiomPermission::All {
@@ -258,9 +265,9 @@ pub fn build_restriction_snapshot(
             evaluate_permission(parent, explicit, is_op)
         });
         if effective && !parent_effective {
-            allowed.push(perm.wire_name().to_owned());
+            allowed.push(perm.wire_name());
         } else if !effective && parent_effective {
-            denied.push(perm.wire_name().to_owned());
+            denied.push(perm.wire_name());
         }
     }
 

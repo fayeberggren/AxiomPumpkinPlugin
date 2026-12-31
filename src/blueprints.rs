@@ -230,7 +230,15 @@ pub struct BlockStateDesc {
 /// Time complexity: O(s * 4096 + b + e) in sections `s`, block entities `b`, and entities `e`.
 pub fn encode_bp_file(
     bp: &RawBlueprint,
-    describe_state: impl Fn(u32) -> BlockStateDesc,
+    mut describe_state: impl FnMut(u32) -> BlockStateDesc,
+    max_nbt_bytes: usize,
+) -> ProtoResult<Vec<u8>> {
+    encode_bp_file_inner(bp, &mut describe_state, max_nbt_bytes)
+}
+
+fn encode_bp_file_inner(
+    bp: &RawBlueprint,
+    describe_state: &mut dyn FnMut(u32) -> BlockStateDesc,
     max_nbt_bytes: usize,
 ) -> ProtoResult<Vec<u8>> {
     let mut out = BufWriter::new();
@@ -250,6 +258,7 @@ pub fn encode_bp_file(
     // BlockRegion NBT
     let mut section_lookup: Vec<(i64, &PalettedSection)> = Vec::with_capacity(bp.sections.len());
     let mut regions = Vec::with_capacity(bp.sections.len());
+    let mut pal_scratch = NbtPaletteScratch::new();
     for (pos, sec) in &bp.sections {
         section_lookup.push((pos.as_long(), sec));
         let mut region = NbtCompound::new();
@@ -258,7 +267,11 @@ pub fn encode_bp_file(
         region.insert("Z", NbtTag::Int(pos.z));
         region.insert(
             "BlockStates",
-            NbtTag::Compound(encode_nbt_block_palette(sec, &describe_state)),
+            NbtTag::Compound(encode_nbt_block_palette(
+                sec,
+                describe_state,
+                &mut pal_scratch,
+            )),
         );
         regions.push(NbtTag::Compound(region));
     }
@@ -317,17 +330,37 @@ pub fn encode_bp_file(
     Ok(out.into_bytes())
 }
 
-/// Computes IEEE 802.3 CRC-32 (RFC 1952 gzip checksum, polynomial `0xEDB8_8320`).
+/// 16-entry nibble lookup table for IEEE 802.3 CRC-32 (`0xEDB8_8320`, 64 bytes `.rodata`).
+const CRC32_NIBBLE_LUT: [u32; 16] = {
+    let mut t = [0u32; 16];
+    let mut i = 0usize;
+    while i < 16 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 4 {
+            c = if (c & 1) != 0 {
+                (c >> 1) ^ 0xEDB8_8320
+            } else {
+                c >> 1
+            };
+            k += 1;
+        }
+        t[i] = c;
+        i += 1;
+    }
+    t
+};
+
+/// Computes IEEE 802.3 CRC-32 (RFC 1952 gzip checksum, polynomial `0xEDB8_8320`) using a 4-bit
+/// nibble table.
 ///
 /// Time complexity: O(n) in `data.len()`.
 fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &byte in data {
         crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
+        crc = (crc >> 4) ^ CRC32_NIBBLE_LUT[(crc & 0x0F) as usize];
+        crc = (crc >> 4) ^ CRC32_NIBBLE_LUT[(crc & 0x0F) as usize];
     }
     !crc
 }
@@ -352,18 +385,16 @@ pub fn gzip_compress(raw: &[u8]) -> Vec<u8> {
 /// Time complexity: O(n) in the decompressed length `n`.
 pub fn gzip_decompress_with_limit(compressed: &[u8], limit: usize) -> ProtoResult<Vec<u8>> {
     if compressed.len() < 18 || compressed[0] != 0x1F || compressed[1] != 0x8B {
-        return Err(ProtocolError::InvalidData("invalid gzip header".into()));
+        return Err(ProtocolError::InvalidData("invalid gzip header"));
     }
     if compressed[2] != 8 {
         return Err(ProtocolError::InvalidData(
-            "unsupported gzip compression method".into(),
+            "unsupported gzip compression method",
         ));
     }
     let flg = compressed[3];
     if (flg & 0xE0) != 0 {
-        return Err(ProtocolError::InvalidData(
-            "invalid gzip reserved flags".into(),
-        ));
+        return Err(ProtocolError::InvalidData("invalid gzip reserved flags"));
     }
     let trailer_start = compressed.len() - 8;
     let mut pos = 10usize;
@@ -405,7 +436,7 @@ pub fn gzip_decompress_with_limit(compressed: &[u8], limit: usize) -> ProtoResul
             count: limit.saturating_add(1),
             max: limit,
         },
-        _ => ProtocolError::InvalidData("gzip decode blueprint failed".into()),
+        _ => ProtocolError::InvalidData("gzip decode blueprint failed"),
     })?;
 
     let expected_crc = u32::from_le_bytes([
@@ -422,16 +453,16 @@ pub fn gzip_decompress_with_limit(compressed: &[u8], limit: usize) -> ProtoResul
     ]);
     if crc32_ieee(&raw) != expected_crc || (raw.len() as u32) != expected_len {
         return Err(ProtocolError::InvalidData(
-            "gzip trailer checksum or length mismatch".into(),
+            "gzip trailer checksum or length mismatch",
         ));
     }
     Ok(raw)
 }
 
-fn read_i32_len_bytes<'a>(r: &mut BufReader<'a>, what: &str) -> ProtoResult<&'a [u8]> {
+fn read_i32_len_bytes<'a>(r: &mut BufReader<'a>) -> ProtoResult<&'a [u8]> {
     let len = r.read_i32()?;
     if len < 0 {
-        return Err(ProtocolError::InvalidData(format!("negative {what} len")));
+        return Err(ProtocolError::InvalidData("negative blueprint section len"));
     }
     r.read_bytes(len as usize)
 }
@@ -441,15 +472,13 @@ fn read_bp_header_and_thumbnail(
     max_nbt_bytes: usize,
 ) -> ProtoResult<(BlueprintHeader, Vec<u8>)> {
     if r.read_i32()? != BLUEPRINT_MAGIC {
-        return Err(ProtocolError::InvalidData(
-            "not a valid Axiom blueprint file".into(),
-        ));
+        return Err(ProtocolError::InvalidData("not a valid Axiom blueprint file"));
     }
-    let header_slice = read_i32_len_bytes(r, "blueprint header")?;
+    let header_slice = read_i32_len_bytes(r)?;
     let mut hr = BufReader::new(header_slice);
     let header_nbt = read_named_compound(&mut hr, max_nbt_bytes)?;
     let header = BlueprintHeader::from_nbt(&header_nbt);
-    let thumbnail = read_i32_len_bytes(r, "thumbnail")?.to_vec();
+    let thumbnail = read_i32_len_bytes(r)?.to_vec();
     Ok((header, thumbnail))
 }
 
@@ -464,24 +493,99 @@ pub fn read_bp_manifest_entry(
     read_bp_header_and_thumbnail(&mut r, max_nbt_bytes)
 }
 
+/// Reads only the [`BlueprintHeader`] and PNG thumbnail directly from `reader` (e.g. an open
+/// `std::fs::File`) without reading the compressed block/entity body from disk.
+///
+/// Time complexity: O(h + t) in header length `h` and thumbnail length `t`.
+pub fn read_bp_manifest_from_reader(
+    reader: &mut dyn std::io::Read,
+    max_nbt_bytes: usize,
+    max_thumbnail_bytes: usize,
+) -> ProtoResult<(BlueprintHeader, Vec<u8>)> {
+    let read_i32_be = |r: &mut dyn std::io::Read| -> ProtoResult<i32> {
+        let mut b = [0u8; 4];
+        r.read_exact(&mut b).map_err(|_| ProtocolError::UnexpectedEof)?;
+        Ok(i32::from_be_bytes(b))
+    };
+
+    if read_i32_be(reader)? != BLUEPRINT_MAGIC {
+        return Err(ProtocolError::InvalidData("not a valid Axiom blueprint file"));
+    }
+    let header_len = read_i32_be(reader)?;
+    if header_len < 0 {
+        return Err(ProtocolError::InvalidData("negative blueprint header len"));
+    }
+    let header_len = header_len as usize;
+    if header_len > max_nbt_bytes {
+        return Err(ProtocolError::LimitExceeded {
+            what: "blueprint_header",
+            count: header_len,
+            max: max_nbt_bytes,
+        });
+    }
+    let mut header_bytes = vec![0u8; header_len];
+    reader
+        .read_exact(&mut header_bytes)
+        .map_err(|_| ProtocolError::UnexpectedEof)?;
+    let mut hr = BufReader::new(&header_bytes);
+    let header_nbt = read_named_compound(&mut hr, max_nbt_bytes)?;
+    let header = BlueprintHeader::from_nbt(&header_nbt);
+
+    let thumb_len = read_i32_be(reader)?;
+    if thumb_len < 0 {
+        return Err(ProtocolError::InvalidData("negative thumbnail len"));
+    }
+    let thumb_len = thumb_len as usize;
+    if thumb_len > max_thumbnail_bytes {
+        return Err(ProtocolError::LimitExceeded {
+            what: "blueprint_thumbnail",
+            count: thumb_len,
+            max: max_thumbnail_bytes,
+        });
+    }
+    let mut thumbnail = vec![0u8; thumb_len];
+    reader
+        .read_exact(&mut thumbnail)
+        .map_err(|_| ProtocolError::UnexpectedEof)?;
+    Ok((header, thumbnail))
+}
+
 /// Decodes a full `.bp` file into a [`RawBlueprint`] ready to transmit via `axiom:response_blueprint`.
 ///
 /// Time complexity: O(s * 4096 + b + e) in sections `s`, block entities `b`, and entities `e`.
 pub fn decode_bp_file(
     file_bytes: &[u8],
-    resolve_state: impl Fn(&str, &[(String, String)]) -> Option<u32>,
+    mut resolve_state: impl FnMut(&str, &[(String, String)]) -> Option<u32>,
+    void_air_state_id: u32,
+    structure_void_state_id: u32,
+    max_nbt_bytes: usize,
+) -> ProtoResult<RawBlueprint> {
+    decode_bp_file_inner(
+        file_bytes,
+        &mut resolve_state,
+        void_air_state_id,
+        structure_void_state_id,
+        max_nbt_bytes,
+    )
+}
+
+type BlockStateResolver<'a> = &'a mut dyn FnMut(&str, &[(String, String)]) -> Option<u32>;
+
+fn decode_bp_file_inner(
+    file_bytes: &[u8],
+    resolve_state: BlockStateResolver<'_>,
     void_air_state_id: u32,
     structure_void_state_id: u32,
     max_nbt_bytes: usize,
 ) -> ProtoResult<RawBlueprint> {
     let mut r = BufReader::new(file_bytes);
     let (header, thumbnail) = read_bp_header_and_thumbnail(&mut r, max_nbt_bytes)?;
-    let compressed_body = read_i32_len_bytes(&mut r, "blueprint body")?;
+    let compressed_body = read_i32_len_bytes(&mut r)?;
     let body_limit = max_nbt_bytes.max(16 * 1024 * 1024);
     let raw_body = gzip_decompress_with_limit(compressed_body, body_limit)?;
 
     let mut br = BufReader::new(&raw_body);
-    let body_nbt = read_named_compound(&mut br, body_limit)?;
+    let mut body_nbt = read_named_compound(&mut br, body_limit)?;
 
     let empty_id = if header.version <= 1 {
         structure_void_state_id
@@ -501,7 +605,7 @@ pub fn decode_bp_file(
             let Some(states_tag) = region.get_compound("BlockStates") else {
                 continue;
             };
-            let mut sec = decode_nbt_block_palette(states_tag, &resolve_state, empty_id)?;
+            let mut sec = decode_nbt_block_palette(states_tag, resolve_state, empty_id)?;
             // Upgrade v1 blueprints (empty = structure_void) to v2 wire format (empty = void_air).
             if header.version <= 1 && structure_void_state_id != void_air_state_id {
                 sec.replace_value(structure_void_state_id, void_air_state_id);
@@ -511,31 +615,29 @@ pub fn decode_bp_file(
     }
 
     let mut block_entities = Vec::new();
-    if let Some(bes) = body_nbt.get_list("BlockEntities") {
+    if let Some(NbtTag::List(bes)) = body_nbt.remove("BlockEntities") {
+        block_entities.reserve(bes.len());
         for tag in bes {
-            let Some(be_nbt) = tag.as_compound() else {
+            let NbtTag::Compound(mut be_nbt) = tag else {
                 continue;
             };
             let x = be_nbt.get_i32("x").unwrap_or(0);
             let y = be_nbt.get_i32("y").unwrap_or(0);
             let z = be_nbt.get_i32("z").unwrap_or(0);
-            let mut stripped = be_nbt.clone();
-            stripped.remove("x");
-            stripped.remove("y");
-            stripped.remove("z");
-            stripped.remove("id");
+            be_nbt.retain(|k, _| !matches!(k, "x" | "y" | "z" | "id"));
             block_entities.push((
                 BlockPos::new(x, y, z),
-                CompressedBlockEntity::compress(&stripped),
+                CompressedBlockEntity::compress(&be_nbt),
             ));
         }
     }
 
     let mut entities = Vec::new();
-    if let Some(ents) = body_nbt.get_list("Entities") {
+    if let Some(NbtTag::List(ents)) = body_nbt.remove("Entities") {
+        entities.reserve(ents.len());
         for tag in ents {
-            if let Some(c) = tag.as_compound() {
-                entities.push(c.clone());
+            if let NbtTag::Compound(c) = tag {
+                entities.push(c);
             }
         }
     }
@@ -563,7 +665,6 @@ pub fn encode_s2c_blueprint_manifest(
     }
 
     let mut packets = Vec::new();
-    let mut entry_buf = BufWriter::new();
     let mut idx = 0usize;
     let mut first = true;
     while idx < entries.len() {
@@ -573,14 +674,14 @@ pub fn encode_s2c_blueprint_manifest(
         let mut wrote_any = false;
         while idx < entries.len() {
             let (path, header, thumb) = &entries[idx];
-            entry_buf.clear();
-            entry_buf.write_string(path);
-            header.write_wire(&mut entry_buf);
-            entry_buf.write_byte_array(thumb);
-            if wrote_any && w.len() + entry_buf.len() + 1 > MAX_S2C_BLUEPRINT_MANIFEST_BYTES {
+            let mark = w.len();
+            w.write_string(path);
+            header.write_wire(&mut w);
+            w.write_byte_array(thumb);
+            if wrote_any && w.len() + 1 > MAX_S2C_BLUEPRINT_MANIFEST_BYTES {
+                w.truncate(mark);
                 break;
             }
-            w.write_bytes(entry_buf.as_slice());
             idx += 1;
             wrote_any = true;
         }
@@ -615,12 +716,44 @@ fn block_state_to_nbt(desc: BlockStateDesc) -> NbtTag {
     NbtTag::Compound(entry)
 }
 
+/// Reusable scratch buffers for O(4096) palette deduplication across all sections of a blueprint.
+struct NbtPaletteScratch {
+    ht_keys: Vec<u32>,
+    ht_vals: Vec<u16>,
+    mapped: Vec<u32>,
+}
+
+impl NbtPaletteScratch {
+    const TABLE_SIZE: usize = 8192;
+    const TABLE_MASK: usize = Self::TABLE_SIZE - 1;
+
+    const fn new() -> Self {
+        Self {
+            ht_keys: Vec::new(),
+            ht_vals: Vec::new(),
+            mapped: Vec::new(),
+        }
+    }
+
+    fn reset(&mut self, entry_count: usize) {
+        if self.ht_keys.is_empty() {
+            self.ht_keys.resize(Self::TABLE_SIZE, 0);
+            self.ht_vals.resize(Self::TABLE_SIZE, u16::MAX);
+        } else {
+            self.ht_vals.fill(u16::MAX);
+        }
+        self.mapped.clear();
+        self.mapped.reserve(entry_count);
+    }
+}
+
 /// Encodes a 4096-entry [`PalettedSection`] into Minecraft's disk NBT `{palette, data}` format.
 ///
 /// Time complexity: O(1) for `Single`, O(4096) for `Dense`.
 fn encode_nbt_block_palette(
     sec: &PalettedSection,
-    describe_state: &impl Fn(u32) -> BlockStateDesc,
+    describe_state: &mut dyn FnMut(u32) -> BlockStateDesc,
+    scratch: &mut NbtPaletteScratch,
 ) -> NbtCompound {
     let entries = match sec {
         PalettedSection::Single { value, .. } => {
@@ -634,25 +767,28 @@ fn encode_nbt_block_palette(
         PalettedSection::Dense(entries) => entries.as_slice(),
     };
 
+    // Open-addressed hash table (8192 slots for <= 4096 unique section states, load factor <= 0.5)
+    // guarantees O(4096) palette deduplication without HashMap monomorphisation.
+    scratch.reset(entries.len());
     let mut palette_ids: Vec<u32> = Vec::new();
-    let mut mapped = Vec::with_capacity(entries.len());
-    let mut last: Option<(u32, u32)> = None;
+
     for &id in entries {
-        let pal_idx = if let Some((lv, li)) = last
-            && lv == id
-        {
-            li
-        } else if let Some(pos) = palette_ids.iter().position(|&x| x == id) {
-            let idx = pos as u32;
-            last = Some((id, idx));
-            idx
-        } else {
-            let idx = palette_ids.len() as u32;
-            palette_ids.push(id);
-            last = Some((id, idx));
-            idx
+        let mut slot = ((id.wrapping_mul(0x9E37_79B1)) >> 19) as usize & NbtPaletteScratch::TABLE_MASK;
+        let pal_idx = loop {
+            let existing = scratch.ht_vals[slot];
+            if existing == u16::MAX {
+                let idx = palette_ids.len() as u32;
+                palette_ids.push(id);
+                scratch.ht_keys[slot] = id;
+                scratch.ht_vals[slot] = idx as u16;
+                break idx;
+            }
+            if scratch.ht_keys[slot] == id {
+                break u32::from(existing);
+            }
+            slot = (slot + 1) & NbtPaletteScratch::TABLE_MASK;
         };
-        mapped.push(pal_idx);
+        scratch.mapped.push(pal_idx);
     }
 
     let palette_nbt: Vec<NbtTag> = palette_ids
@@ -667,7 +803,7 @@ fn encode_nbt_block_palette(
         let bits = ceil_log2(palette_ids.len()).max(4);
         let values_per_long = 64 / usize::from(bits);
         let mut data = Vec::with_capacity(BLOCK_SECTION_SIZE.div_ceil(values_per_long));
-        pack_paletted_longs(&mapped, bits, |word| data.push(word as i64));
+        pack_paletted_longs(&scratch.mapped, bits, |word| data.push(word as i64));
         out.insert("data", NbtTag::LongArray(data));
     }
 
@@ -679,7 +815,7 @@ fn encode_nbt_block_palette(
 /// Time complexity: O(4096).
 fn decode_nbt_block_palette(
     tag: &NbtCompound,
-    resolve_state: &impl Fn(&str, &[(String, String)]) -> Option<u32>,
+    resolve_state: BlockStateResolver<'_>,
     fallback_id: u32,
 ) -> ProtoResult<PalettedSection> {
     let Some(palette_list) = tag.get_list("palette") else {

@@ -7,13 +7,15 @@ const MAX_ANNOTATION_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_BLUEPRINT_SCAN_DEPTH: usize = 16;
 
 use pumpkin_plugin_api::{
-    GameRule, GameRuleValue, Player, World,
+    GameRule, GameRuleValue, Player, Server, World,
     host::uuid::Uuid as WitUuid,
     host::world::{get_block_state_count, resolve_block_state},
 };
 
 use crate::annotations::WorldAnnotations;
-use crate::blueprints::{BlueprintHeader, encode_s2c_blueprint_manifest, read_bp_manifest_entry};
+use crate::blueprints::{
+    BlueprintHeader, encode_s2c_blueprint_manifest, read_bp_manifest_from_reader,
+};
 use crate::config::{AxiomConfig, CompiledConfig};
 use crate::permissions::{
     AxiomPermission, PermissionOverrides, RestrictionSnapshot, build_restriction_snapshot,
@@ -277,10 +279,14 @@ pub async fn send_payload(player: &Player, channel: &str, data: Vec<u8>) {
     }
 }
 
-fn explicit_perm(player: &Player, perm: AxiomPermission) -> Option<bool> {
-    let namespaced = perm.pumpkin_node();
+fn explicit_perm_with_buf(
+    player: &Player,
+    perm: AxiomPermission,
+    node_buf: &mut String,
+) -> Option<bool> {
+    let namespaced = perm.pumpkin_node_into(node_buf);
     player
-        .has_permission_set(&namespaced)
+        .has_permission_set(namespaced)
         .or_else(|| player.has_permission_set(perm.node()))
 }
 
@@ -292,30 +298,58 @@ fn explicit_perm(player: &Player, perm: AxiomPermission) -> Option<bool> {
 ///
 /// Time complexity: O(d) in permission hierarchy depth `d <= 4`.
 pub async fn player_has_axiom_perm(player: &Player, perm: AxiomPermission) -> bool {
+    let mut node_buf = String::with_capacity(64);
     let mut cur = Some(perm);
     while let Some(p) = cur {
-        if let Some(explicit) = explicit_perm(player, p) {
+        if let Some(explicit) = explicit_perm_with_buf(player, p, &mut node_buf) {
             return explicit;
         }
         cur = p.parent();
     }
-    if let Some(all) = explicit_perm(player, AxiomPermission::All) {
+    if let Some(all) = explicit_perm_with_buf(player, AxiomPermission::All, &mut node_buf) {
         return all;
     }
-    player.has_permission(perm.pumpkin_node()).await
+    let namespaced = perm.pumpkin_node_into(&mut node_buf).to_owned();
+    player.has_permission(namespaced).await
 }
 
 /// Computes the player's current [`RestrictionSnapshot`] via Pumpkin's permission system
 /// (explicit overrides, external permission-plugin hooks, and OP defaults).
+///
+/// Memoises explicit permission checks once per node across all 96 permissions while reusing a
+/// single `String` scratch buffer to eliminate repeated parent-chain WIT crossings and allocations.
 ///
 /// Time complexity: O(P) in the number of Axiom permissions `P` (96).
 pub async fn compute_player_restrictions(
     player: &Player,
     infinite_reach_limit: i32,
 ) -> RestrictionSnapshot {
+    let mut node_buf = String::with_capacity(64);
+    let mut explicit_cache: [Option<bool>; AxiomPermission::COUNT] =
+        [None; AxiomPermission::COUNT];
+    for &perm in AxiomPermission::ALL_VARIANTS {
+        explicit_cache[perm as usize] = explicit_perm_with_buf(player, perm, &mut node_buf);
+    }
+
+    let explicit_all = explicit_cache[AxiomPermission::All as usize];
     let mut effective = PermissionOverrides::new();
     for &perm in AxiomPermission::ALL_VARIANTS {
-        let val = player_has_axiom_perm(player, perm).await;
+        let mut resolved = None;
+        let mut cur = Some(perm);
+        while let Some(p) = cur {
+            if let Some(val) = explicit_cache[p as usize] {
+                resolved = Some(val);
+                break;
+            }
+            cur = p.parent();
+        }
+        let val = match resolved.or(explicit_all) {
+            Some(v) => v,
+            None => {
+                let namespaced = perm.pumpkin_node_into(&mut node_buf).to_owned();
+                player.has_permission(namespaced).await
+            }
+        };
         effective.insert(perm, val);
     }
     build_restriction_snapshot(&effective, false, infinite_reach_limit)
@@ -442,8 +476,12 @@ fn collect_blueprints(
             let mut key = String::with_capacity(1 + stripped.len());
             key.push('/');
             key.push_str(stripped);
-            if let Ok(bytes) = fs::read(&path)
-                && let Ok((header, thumb)) = read_bp_manifest_entry(&bytes, max_nbt_bytes)
+            if let Ok(mut file) = fs::File::open(&path)
+                && let Ok((header, thumb)) = read_bp_manifest_from_reader(
+                    &mut file,
+                    max_nbt_bytes,
+                    MAX_BLUEPRINT_FILE_BYTES as usize,
+                )
             {
                 out.push((key, header, thumb));
             }
@@ -513,10 +551,13 @@ pub async fn send_server_heightmaps(player: &Player, data_folder: &Path) {
 /// player's current world whenever its dimension or name matches (essential on multi-world
 /// servers where many plot/island worlds all share `minecraft:overworld`).
 ///
-/// Time complexity: O(W) in the number of loaded worlds `W`.
+/// Avoids `server.get_all_worlds()` unless both the player's current world and direct
+/// `server.get_world_by_name` lookup miss.
+///
+/// Time complexity: O(1) on current-world or direct-name hit, O(W) fallback in world count `W`.
 pub fn find_world_by_dimension(
     player: &Player,
-    worlds: Vec<World>,
+    server: &Server,
     dimension_key: &str,
 ) -> Option<World> {
     let norm = dimension_key
@@ -525,14 +566,21 @@ pub fn find_world_by_dimension(
     let matches_world = |w: &World| {
         let w_dim = w.get_dimension();
         let w_dim_norm = w_dim.strip_prefix("minecraft:").unwrap_or(&w_dim);
-        w_dim == dimension_key
-            || w_dim_norm == norm
-            || w.get_name() == dimension_key
-            || w.get_name() == norm
+        if w_dim == dimension_key || w_dim_norm == norm {
+            return true;
+        }
+        let w_name = w.get_name();
+        w_name == dimension_key || w_name == norm
     };
     let current = player.get_world();
     if matches_world(&current) {
         return Some(current);
     }
-    worlds.into_iter().find(matches_world)
+    if let Some(w) = server
+        .get_world_by_name(dimension_key)
+        .or_else(|| (norm != dimension_key).then(|| server.get_world_by_name(norm)).flatten())
+    {
+        return Some(w);
+    }
+    server.get_all_worlds().into_iter().find(matches_world)
 }

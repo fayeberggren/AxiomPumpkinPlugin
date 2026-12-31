@@ -146,6 +146,17 @@ impl NbtCompound {
         }
     }
 
+    /// Inserts or replaces an entry without allocating a `String` when `key` already exists.
+    ///
+    /// Time complexity: O(k) in the number of entries `k`.
+    pub fn insert_str(&mut self, key: &str, value: NbtTag) {
+        if let Some((_, existing)) = self.entries.iter_mut().find(|(k, _)| k == key) {
+            *existing = value;
+        } else {
+            self.entries.push((key.to_owned(), value));
+        }
+    }
+
     /// Removes an entry by key.
     ///
     /// Time complexity: O(k) in the number of entries `k`.
@@ -237,7 +248,7 @@ fn read_compound_body(
     depth: usize,
 ) -> ProtoResult<NbtCompound> {
     if depth > MAX_NBT_DEPTH {
-        return Err(ProtocolError::InvalidData("NBT nesting too deep".into()));
+        return Err(ProtocolError::InvalidData("NBT nesting too deep"));
     }
     acc.account(48)?;
     let mut compound = NbtCompound::new();
@@ -258,11 +269,10 @@ fn read_nbt_array_len(
     reader: &mut BufReader<'_>,
     acc: &mut Accounter,
     elem_bytes: usize,
-    what: &str,
 ) -> ProtoResult<usize> {
     let len = reader.read_i32()?;
     if len < 0 {
-        return Err(ProtocolError::InvalidData(format!("negative NBT {what}")));
+        return Err(ProtocolError::InvalidData("negative NBT array length"));
     }
     let len = len as usize;
     acc.account(24usize.saturating_add(len.saturating_mul(elem_bytes)))?;
@@ -304,28 +314,24 @@ fn read_tag_payload(
             Ok(NbtTag::Double(reader.read_f64()?))
         }
         7 => {
-            let len = read_nbt_array_len(reader, acc, 1, "byte array")?;
+            let len = read_nbt_array_len(reader, acc, 1)?;
             let bytes = reader.read_bytes(len)?;
             Ok(NbtTag::ByteArray(bytes.iter().map(|&b| b as i8).collect()))
         }
         8 => Ok(NbtTag::String(read_nbt_string(reader, acc)?)),
         9 => {
             if depth > MAX_NBT_DEPTH {
-                return Err(ProtocolError::InvalidData(
-                    "NBT list nesting too deep".into(),
-                ));
+                return Err(ProtocolError::InvalidData("NBT list nesting too deep"));
             }
             let elem_type = reader.read_u8()?;
             let len = reader.read_i32()?;
             if len < 0 {
-                return Err(ProtocolError::InvalidData(
-                    "negative NBT list length".into(),
-                ));
+                return Err(ProtocolError::InvalidData("negative NBT list length"));
             }
             let len = len as usize;
             if elem_type == 0 && len > 0 {
                 return Err(ProtocolError::InvalidData(
-                    "non-empty NBT list with TAG_End element type".into(),
+                    "non-empty NBT list with TAG_End element type",
                 ));
             }
             acc.account(37usize.saturating_add(len.saturating_mul(4)))?;
@@ -337,7 +343,7 @@ fn read_tag_payload(
         }
         10 => Ok(NbtTag::Compound(read_compound_body(reader, acc, depth)?)),
         11 => {
-            let len = read_nbt_array_len(reader, acc, 4, "int array")?;
+            let len = read_nbt_array_len(reader, acc, 4)?;
             let mut out = Vec::with_capacity(len.min(256));
             for _ in 0..len {
                 out.push(reader.read_i32()?);
@@ -345,16 +351,14 @@ fn read_tag_payload(
             Ok(NbtTag::IntArray(out))
         }
         12 => {
-            let len = read_nbt_array_len(reader, acc, 8, "long array")?;
+            let len = read_nbt_array_len(reader, acc, 8)?;
             let mut out = Vec::with_capacity(len.min(256));
             for _ in 0..len {
                 out.push(reader.read_i64()?);
             }
             Ok(NbtTag::LongArray(out))
         }
-        other => Err(ProtocolError::InvalidData(format!(
-            "unknown NBT tag type: {other}"
-        ))),
+        _ => Err(ProtocolError::InvalidData("unknown NBT tag type")),
     }
 }
 
@@ -383,6 +387,7 @@ fn write_tag_payload(writer: &mut BufWriter, tag: &NbtTag) {
         NbtTag::Double(v) => writer.write_f64(*v),
         NbtTag::ByteArray(arr) => {
             writer.write_i32(arr.len() as i32);
+            writer.reserve(arr.len());
             for &b in arr {
                 writer.write_i8(b);
             }
@@ -422,9 +427,7 @@ fn read_root_compound(
         return Ok(None);
     }
     if tag_type != 10 {
-        return Err(ProtocolError::InvalidData(format!(
-            "expected root NBT compound (10), got {tag_type}"
-        )));
+        return Err(ProtocolError::InvalidData("expected root NBT compound (10)"));
     }
     let mut acc = Accounter::new(max_bytes);
     if named {
@@ -497,72 +500,73 @@ fn merge_axiom_nbt_depth(target: &mut NbtCompound, delta: &NbtCompound, depth: u
                 } else if delta_sub.contains("axiom:modify") {
                     let mut cleaned = delta_sub.clone();
                     cleaned.remove("axiom:modify");
-                    target.insert(key.to_owned(), NbtTag::Compound(cleaned));
+                    target.insert_str(key, NbtTag::Compound(cleaned));
                 } else if let Some(NbtTag::Compound(target_sub)) = target.get_mut(key) {
                     merge_axiom_nbt_depth(target_sub, delta_sub, depth + 1);
                 } else {
-                    target.insert(key.to_owned(), NbtTag::Compound(delta_sub.clone()));
+                    target.insert_str(key, NbtTag::Compound(delta_sub.clone()));
                 }
             }
             other => {
-                target.insert(key.to_owned(), other.clone());
+                target.insert_str(key, other.clone());
             }
         }
     }
 }
 
-/// Entity NBT keys permitted when `disable_entity_sanitization` is false (matches AxiomPaperPlugin).
-const ALLOWED_ENTITY_KEYS: &[&str] = &[
-    "id",
-    "Pos",
-    "Rotation",
-    "Invulnerable",
+/// Strictly sorted entity NBT keys permitted when `disable_entity_sanitization` is false
+/// (matches AxiomPaperPlugin).
+const ALLOWED_ENTITY_KEYS: [&str; 43] = [
+    "ArmorItems",
     "CustomName",
     "CustomNameVisible",
-    "Silent",
-    "NoGravity",
-    "Glowing",
-    "Tags",
-    "Passengers",
-    "ArmorItems",
-    "HandItems",
-    "Small",
-    "ShowArms",
     "DisabledSlots",
-    "NoBasePlate",
+    "Glowing",
+    "HandItems",
+    "Invulnerable",
     "Marker",
+    "NoBasePlate",
+    "NoGravity",
+    "Passengers",
+    "Pos",
     "Pose",
-    "data",
-    "transformation",
-    "interpolation_duration",
-    "start_interpolation",
-    "teleport_duration",
-    "billboard",
-    "view_range",
-    "shadow_radius",
-    "shadow_strength",
-    "width",
-    "height",
-    "glow_color_override",
-    "brightness",
-    "line_width",
-    "text_opacity",
-    "background",
-    "shadow",
-    "see_through",
-    "default_background",
+    "Rotation",
+    "ShowArms",
+    "Silent",
+    "Small",
+    "Tags",
     "alignment",
-    "text",
+    "background",
+    "billboard",
     "block_state",
+    "brightness",
+    "data",
+    "default_background",
+    "glow_color_override",
+    "height",
+    "id",
+    "interpolation_duration",
     "item",
     "item_display",
+    "line_width",
+    "see_through",
+    "shadow",
+    "shadow_radius",
+    "shadow_strength",
+    "start_interpolation",
+    "teleport_duration",
+    "text",
+    "text_opacity",
+    "transformation",
+    "view_range",
+    "width",
 ];
 
 /// Strips disallowed keys from entity NBT recursively through `Passengers`.
 ///
-/// Time complexity: O(n) in the total number of keys across the entity and its passengers.
+/// Time complexity: O(n log K) in the total number of keys `n` and allowlist size `K = 43`.
 pub fn sanitize_entity_nbt(root: &mut NbtCompound) {
-    root.retain(|key, _| ALLOWED_ENTITY_KEYS.contains(&key));
+    root.retain(|key, _| ALLOWED_ENTITY_KEYS.binary_search(&key).is_ok());
     if let Some(NbtTag::List(passengers)) = root.get_mut("Passengers") {
         for passenger in passengers {
             if let NbtTag::Compound(c) = passenger {

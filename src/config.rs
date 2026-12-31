@@ -7,12 +7,12 @@ use crate::protocol::{
     DEFAULT_TUNNEL_SPLIT_SIZE, LARGE_COLLECTION_READ_LIMIT,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConfigError(pub String);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConfigError(pub &'static str);
 
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(self.0)
     }
 }
 
@@ -31,7 +31,7 @@ impl MismatchAction {
             "warn" => Ok(Self::Warn),
             "kick" => Ok(Self::Kick),
             "ignore" => Ok(Self::Ignore),
-            other => Err(ConfigError(format!("invalid mismatch action: {other}"))),
+            _ => Err(ConfigError("invalid mismatch action")),
         }
     }
 
@@ -250,27 +250,53 @@ impl CompiledConfig {
 
     /// Returns whether `entity_type` (with or without `"minecraft:"`) is allowed.
     ///
-    /// Time complexity: O(log e) via binary search over sorted filter lists.
+    /// Time complexity: O(log e) via binary search over sorted filter lists (zero-alloc on
+    /// normalised lowercase IDs).
     pub fn is_entity_allowed(&self, entity_type: &str) -> bool {
-        let norm = normalize_namespaced(entity_type);
-        if !self.whitelist_entities.is_empty() && self.whitelist_entities.binary_search(&norm).is_err()
+        if self.whitelist_entities.is_empty() && self.blacklist_entities.is_empty() {
+            return true;
+        }
+        if !self.whitelist_entities.is_empty()
+            && !sorted_contains_namespaced(&self.whitelist_entities, entity_type)
         {
             return false;
         }
-        self.blacklist_entities.binary_search(&norm).is_err()
+        !sorted_contains_namespaced(&self.blacklist_entities, entity_type)
     }
 
     /// Returns whether `block_name` (with or without `"minecraft:"`) is disallowed.
     ///
-    /// Time complexity: O(log b) via binary search over sorted disallowed block IDs.
+    /// Time complexity: O(log b) via binary search over sorted disallowed block IDs (zero-alloc on
+    /// normalised lowercase IDs).
     pub fn is_block_disallowed(&self, block_name: &str) -> bool {
         if self.disallowed_blocks.is_empty() {
             return false;
         }
-        self.disallowed_blocks
-            .binary_search(&normalize_namespaced(block_name))
-            .is_ok()
+        sorted_contains_namespaced(&self.disallowed_blocks, block_name)
     }
+}
+
+/// Checks membership of `id` in a sorted, normalised `"namespace:path"` list without allocating
+/// when `id` is already trimmed lowercase with a namespace (or bare lowercase ASCII).
+///
+/// Time complexity: O(log n) in `sorted.len()`.
+fn sorted_contains_namespaced(sorted: &[String], id: &str) -> bool {
+    let trimmed = id.trim();
+    if !trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        if trimmed.contains(':') {
+            return sorted.binary_search_by(|entry| entry.as_str().cmp(trimmed)).is_ok();
+        }
+        return sorted
+            .binary_search_by(|entry| {
+                let Some(rest) = entry.strip_prefix("minecraft:") else {
+                    return entry.as_str().cmp("minecraft:");
+                };
+                rest.cmp(trimmed)
+            })
+            .is_ok();
+    }
+    let norm = normalize_namespaced(trimmed);
+    sorted.binary_search(&norm).is_ok()
 }
 
 pub fn normalize_namespaced(id: &str) -> String {
@@ -290,6 +316,7 @@ pub fn normalize_namespaced(id: &str) -> String {
 // ---------------------------------------------------------------------------
 
 struct TomlCursor<'a> {
+    text: &'a str,
     src: &'a [u8],
     pos: usize,
 }
@@ -297,6 +324,7 @@ struct TomlCursor<'a> {
 impl<'a> TomlCursor<'a> {
     const fn new(s: &'a str) -> Self {
         Self {
+            text: s,
             src: s.as_bytes(),
             pos: 0,
         }
@@ -327,9 +355,8 @@ impl<'a> TomlCursor<'a> {
     fn expect_line_end(&mut self) -> Result<(), ConfigError> {
         self.skip_ws_and_comments(false);
         match self.peek() {
-            None => Ok(()),
-            Some(b'\r' | b'\n') => Ok(()),
-            Some(_) => Err(ConfigError("unexpected trailing tokens on line".into())),
+            None | Some(b'\r' | b'\n') => Ok(()),
+            Some(_) => Err(ConfigError("unexpected trailing tokens on line")),
         }
     }
 
@@ -343,17 +370,16 @@ impl<'a> TomlCursor<'a> {
             }
         }
         if self.pos == start {
-            return Err(ConfigError("expected TOML key".into()));
+            return Err(ConfigError("expected TOML key"));
         }
-        std::str::from_utf8(&self.src[start..self.pos])
-            .map_err(|_| ConfigError("invalid UTF-8 key".into()))
+        Ok(&self.text[start..self.pos])
     }
 
     fn read_string(&mut self) -> Result<String, ConfigError> {
         match self.peek() {
             Some(b'"') => self.read_basic_string(),
             Some(b'\'') => self.read_literal_string(),
-            _ => Err(ConfigError("expected quoted string".into())),
+            _ => Err(ConfigError("expected quoted string")),
         }
     }
 
@@ -362,18 +388,16 @@ impl<'a> TomlCursor<'a> {
         let start = self.pos;
         while let Some(b) = self.peek() {
             if b == b'\'' {
-                let s = std::str::from_utf8(&self.src[start..self.pos])
-                    .map_err(|_| ConfigError("invalid UTF-8 string".into()))?
-                    .to_owned();
+                let s = self.text[start..self.pos].to_owned();
                 self.pos += 1;
                 return Ok(s);
             }
             if b == b'\n' || b == b'\r' {
-                return Err(ConfigError("unterminated literal string".into()));
+                return Err(ConfigError("unterminated literal string"));
             }
             self.pos += 1;
         }
-        Err(ConfigError("unterminated literal string".into()))
+        Err(ConfigError("unterminated literal string"))
     }
 
     fn read_basic_string(&mut self) -> Result<String, ConfigError> {
@@ -385,12 +409,10 @@ impl<'a> TomlCursor<'a> {
                     self.pos += 1;
                     return Ok(out);
                 }
-                b'\n' | b'\r' => return Err(ConfigError("unterminated basic string".into())),
+                b'\n' | b'\r' => return Err(ConfigError("unterminated basic string")),
                 b'\\' => {
                     self.pos += 1;
-                    let esc = self
-                        .peek()
-                        .ok_or_else(|| ConfigError("unterminated escape".into()))?;
+                    let esc = self.peek().ok_or(ConfigError("unterminated escape"))?;
                     self.pos += 1;
                     match esc {
                         b'"' => out.push('"'),
@@ -403,31 +425,28 @@ impl<'a> TomlCursor<'a> {
                         b'u' | b'U' => {
                             let digits = if esc == b'u' { 4 } else { 8 };
                             let end = self.pos + digits;
-                            if end > self.src.len() {
-                                return Err(ConfigError("truncated unicode escape".into()));
-                            }
-                            let hex = std::str::from_utf8(&self.src[self.pos..end])
-                                .map_err(|_| ConfigError("invalid unicode escape".into()))?;
+                            let hex = self
+                                .text
+                                .get(self.pos..end)
+                                .ok_or(ConfigError("truncated unicode escape"))?;
                             let cp = u32::from_str_radix(hex, 16)
-                                .map_err(|_| ConfigError("invalid unicode escape".into()))?;
+                                .map_err(|_| ConfigError("invalid unicode escape"))?;
                             let ch = char::from_u32(cp)
-                                .ok_or_else(|| ConfigError("invalid unicode scalar".into()))?;
+                                .ok_or(ConfigError("invalid unicode scalar"))?;
                             out.push(ch);
                             self.pos = end;
                         }
-                        _ => return Err(ConfigError("unknown escape sequence".into())),
+                        _ => return Err(ConfigError("unknown escape sequence")),
                     }
                 }
                 _ => {
-                    let rest = std::str::from_utf8(&self.src[self.pos..])
-                        .map_err(|_| ConfigError("invalid UTF-8 string".into()))?;
-                    let ch = rest.chars().next().unwrap();
+                    let ch = self.text[self.pos..].chars().next().unwrap();
                     out.push(ch);
                     self.pos += ch.len_utf8();
                 }
             }
         }
-        Err(ConfigError("unterminated basic string".into()))
+        Err(ConfigError("unterminated basic string"))
     }
 
     fn read_bool(&mut self) -> Result<bool, ConfigError> {
@@ -439,7 +458,7 @@ impl<'a> TomlCursor<'a> {
             self.pos += 5;
             Ok(false)
         } else {
-            Err(ConfigError("expected boolean".into()))
+            Err(ConfigError("expected boolean"))
         }
     }
 
@@ -455,17 +474,21 @@ impl<'a> TomlCursor<'a> {
                 break;
             }
         }
-        let raw = std::str::from_utf8(&self.src[start..self.pos])
-            .map_err(|_| ConfigError("invalid integer".into()))?;
-        let clean: String = raw.chars().filter(|&c| c != '_').collect();
-        clean
-            .parse::<i32>()
-            .map_err(|_| ConfigError(format!("invalid integer: {raw}")))
+        let raw = &self.text[start..self.pos];
+        if raw.contains('_') {
+            let clean: String = raw.chars().filter(|&c| c != '_').collect();
+            clean
+                .parse::<i32>()
+                .map_err(|_| ConfigError("invalid integer"))
+        } else {
+            raw.parse::<i32>()
+                .map_err(|_| ConfigError("invalid integer"))
+        }
     }
 
     fn read_string_array(&mut self) -> Result<Vec<String>, ConfigError> {
         if self.peek() != Some(b'[') {
-            return Err(ConfigError("expected '['".into()));
+            return Err(ConfigError("expected '['"));
         }
         self.pos += 1;
         let mut items = Vec::new();
@@ -483,7 +506,7 @@ impl<'a> TomlCursor<'a> {
                     self.pos += 1;
                     return Ok(items);
                 }
-                _ => return Err(ConfigError("expected ',' or ']' in array".into())),
+                _ => return Err(ConfigError("expected ',' or ']' in array")),
             }
         }
     }
@@ -516,7 +539,7 @@ impl<'a> TomlCursor<'a> {
                         _ => self.pos += 1,
                     }
                 }
-                Err(ConfigError("unterminated array in unknown key".into()))
+                Err(ConfigError("unterminated array in unknown key"))
             }
             Some(_) => {
                 while let Some(b) = self.peek() {
@@ -527,7 +550,7 @@ impl<'a> TomlCursor<'a> {
                 }
                 Ok(())
             }
-            None => Err(ConfigError("missing value".into())),
+            None => Err(ConfigError("missing value")),
         }
     }
 }
@@ -547,7 +570,7 @@ fn parse_config_toml(toml_str: &str) -> Result<AxiomConfig, ConfigError> {
         let key = cur.read_key()?;
         cur.skip_ws_and_comments(false);
         if cur.peek() != Some(b'=') {
-            return Err(ConfigError(format!("expected '=' after key {key}")));
+            return Err(ConfigError("expected '=' after key"));
         }
         cur.pos += 1;
         cur.skip_ws_and_comments(false);

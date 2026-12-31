@@ -3,7 +3,7 @@ use std::io::Read;
 
 use ruzstd::decoding::{BlockDecodingStrategy, Dictionary, FrameDecoder};
 
-use super::{ProtoResult, ProtocolError};
+use super::{BufWriter, ProtoResult, ProtocolError};
 
 /// Raw-deflated Zstandard dictionary bundled from Moulberry/AxiomPaperPlugin (MIT) and
 /// inflated once per thread on first block-entity decode.
@@ -55,16 +55,12 @@ pub fn decompress_block_entity(
             Some(dec) => dec,
             None => {
                 let raw_dict = miniz_oxide::inflate::decompress_to_vec(BLOCK_ENTITIES_DICT_DEFLATE)
-                    .map_err(|_| {
-                        ProtocolError::InvalidData("failed to inflate bundled dict".into())
-                    })?;
-                let dict = Dictionary::decode_dict(&raw_dict).map_err(|_| {
-                    ProtocolError::InvalidData("failed to decode bundled dict".into())
-                })?;
+                    .map_err(|_| ProtocolError::InvalidData("failed to inflate bundled dict"))?;
+                let dict = Dictionary::decode_dict(&raw_dict)
+                    .map_err(|_| ProtocolError::InvalidData("failed to decode bundled dict"))?;
                 let mut dec = FrameDecoder::new();
-                dec.add_dict(dict).map_err(|_| {
-                    ProtocolError::InvalidData("failed to register bundled dict".into())
-                })?;
+                dec.add_dict(dict)
+                    .map_err(|_| ProtocolError::InvalidData("failed to register bundled dict"))?;
                 slot.insert(dec)
             }
         };
@@ -96,7 +92,7 @@ fn decompress_with_decoder(
     decoder.set_max_window_size((max_size as u64).max(2 * 1024 * 1024));
     decoder
         .reset(&mut source)
-        .map_err(|_| ProtocolError::InvalidData("zstd header error".into()))?;
+        .map_err(|_| ProtocolError::InvalidData("zstd header error"))?;
 
     let fcs = decoder.content_size();
     if fcs > max_size as u64 {
@@ -107,43 +103,75 @@ fn decompress_with_decoder(
         });
     }
     if fcs > 0 && fcs != expected_size as u64 {
-        return Err(ProtocolError::InvalidData(format!(
-            "zstd header content size mismatch: expected {expected_size}, header {fcs}"
-        )));
+        return Err(ProtocolError::InvalidData(
+            "zstd header content size mismatch",
+        ));
     }
 
     let mut out = Vec::with_capacity(expected_size.min(64 * 1024));
-    let mut scratch = [0u8; 8192];
     while !decoder.is_finished() || decoder.can_collect() > 0 {
         if !decoder.is_finished() {
             decoder
                 .decode_blocks(&mut source, BlockDecodingStrategy::UptoBytes(16 * 1024))
-                .map_err(|_| ProtocolError::InvalidData("zstd decode error".into()))?;
+                .map_err(|_| ProtocolError::InvalidData("zstd decode error"))?;
         }
         loop {
+            let avail = decoder.can_collect();
+            if avail == 0 {
+                break;
+            }
+            let prev = out.len();
+            let room = expected_size.saturating_sub(prev);
+            let want = avail.min(room.saturating_add(1)).min(16 * 1024);
+            out.resize(prev + want, 0);
             let n = decoder
-                .read(&mut scratch)
-                .map_err(|_| ProtocolError::InvalidData("zstd read error".into()))?;
+                .read(&mut out[prev..prev + want])
+                .map_err(|_| ProtocolError::InvalidData("zstd read error"))?;
+            out.truncate(prev + n);
             if n == 0 {
                 break;
             }
-            if out.len().saturating_add(n) > expected_size {
+            if out.len() > expected_size {
                 return Err(ProtocolError::LimitExceeded {
                     what: "zstd_decoded_bytes",
-                    count: out.len().saturating_add(n),
+                    count: out.len(),
                     max: expected_size,
                 });
             }
-            out.extend_from_slice(&scratch[..n]);
         }
     }
     if out.len() != expected_size {
-        return Err(ProtocolError::InvalidData(format!(
-            "zstd decompressed length mismatch: expected {expected_size}, got {}",
-            out.len()
-        )));
+        return Err(ProtocolError::InvalidData(
+            "zstd decompressed length mismatch",
+        ));
     }
     Ok(out)
+}
+
+/// Writes uncompressed bytes through `write_payload` directly into a single-block Zstd raw frame
+/// referencing `block_entities_v1.dict`, avoiding an intermediate copy for payloads `<= 128 KiB`.
+///
+/// Returns `(uncompressed_len, frame_bytes)`.
+///
+/// Time complexity: O(n) in the serialized payload length `n`.
+pub fn encode_block_entity_frame_with(write_payload: impl FnOnce(&mut BufWriter)) -> (usize, Vec<u8>) {
+    const SINGLE_BLOCK_HDR_LEN: usize = 16;
+    let mut w = BufWriter::with_capacity(128);
+    w.write_bytes(&[0u8; SINGLE_BLOCK_HDR_LEN]);
+    write_payload(&mut w);
+    let payload_len = w.len() - SINGLE_BLOCK_HDR_LEN;
+    if payload_len <= MAX_RAW_BLOCK_LEN {
+        let buf = w.as_mut_slice();
+        buf[0..4].copy_from_slice(&ZSTD_MAGIC);
+        buf[4] = 0xA3;
+        buf[5..9].copy_from_slice(&BLOCK_ENTITIES_DICT_ID.to_le_bytes());
+        buf[9..13].copy_from_slice(&(payload_len as u32).to_le_bytes());
+        let blk_hdr = 1u32 | ((payload_len as u32) << 3);
+        buf[13..16].copy_from_slice(&blk_hdr.to_le_bytes()[..3]);
+        return (payload_len, w.into_bytes());
+    }
+    let frame = encode_block_entity_frame(&w.as_slice()[SINGLE_BLOCK_HDR_LEN..]);
+    (payload_len, frame)
 }
 
 /// Encodes `uncompressed` into an RFC 8878 Zstandard frame referencing `block_entities_v1.dict`.
