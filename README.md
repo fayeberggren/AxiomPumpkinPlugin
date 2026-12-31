@@ -4,23 +4,23 @@ Server-side [Axiom](https://axiom.moulberry.com/) plugin for [PumpkinMC](https:/
 
 ## Installation
 
-Copy `axiom_pumpkin_plugin.wasm` into your Pumpkin server's `plugins/` directory and restart the server. On first load, the plugin creates `plugins/data/axiom-pumpkin-plugin/config.toml`.
+Copy `axiom-pumpkin-plugin-v<version>.wasm` into your Pumpkin server's `plugins/` directory and restart the server. On first load, the plugin creates `plugins/data/axiom-pumpkin-plugin/config.toml`.
 
 ## Building from source
 
 ```bash
 rustup target add wasm32-wasip3
-cargo build --release
+cargo release
 ```
 
-The compiled plugin is written to `target/wasm32-wasip3/release/axiom_pumpkin_plugin.wasm`.
+The versioned release binary is written to `target/release/axiom-pumpkin-plugin-v<version>.wasm`. You can also run `cargo build --release` directly for the raw unstripped component at `target/wasm32-wasip3/release/axiom_pumpkin_plugin.wasm`.
 
 ## Testing
 
 Run the host test suite (protocol codecs, NBT, Zstd dictionary interop with system `zstd`, `PalettedContainer`, tunnel, blueprints, annotations, config, and permissions):
 
 ```bash
-cargo test --target x86_64-unknown-linux-gnu
+cargo test --target host-tuple
 ```
 
 ## Documentation

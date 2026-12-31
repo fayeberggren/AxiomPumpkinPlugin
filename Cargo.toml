@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "xtask"]
+default-members = ["."]
+
 [package]
 name = "axiom-pumpkin-plugin"
 version = "1.1.0"
