@@ -3,26 +3,31 @@ pub mod entities;
 pub mod handlers;
 pub mod state;
 
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use pumpkin_plugin_api::{
-    Context, EventHandler, EventPriority, EventRef, Plugin, PluginMetadata, Result, Server,
-    TextComponent,
-    command::{Command, CommandError, CommandSender, ConsumedArgs},
-    commands::CommandHandler,
+    Context, Event, EventPriority, EventType, PluginMetadata, Server, TextComponent,
+    command::{Command, CommandError, CommandSender, CommandSuggestions, ConsumedArgs, SuggestionRequest},
     common::NamedColor,
-    events::{PlayerChangedWorldEvent, PlayerCustomPayloadEvent, PlayerLeaveEvent},
-    host::permission::{Permission, PermissionChild, PermissionDefault, PermissionLevel},
-    host::uuid,
-    permissions, register_plugin, scheduler,
+    gametest::{
+        AsyncTestCallbackId, BlockPermutation, BlockPredicateCallbackId, EntityPredicateCallbackId,
+        Test, TestCallbackId, VoidCallbackId,
+    },
+    host::{
+        ipc::{IpcMessage, PluginId},
+        permission::{Permission, PermissionChild, PermissionDefault, PermissionLevel},
+        scheduler as host_scheduler, uuid,
+        world::{ChunkBuffer, Entity, GenerationPhase},
+    },
+    logging::{self, LogLevel},
+    permissions, wit,
 };
 
 use crate::permissions::AxiomPermission;
 use crate::plugin::handlers::handle_custom_payload;
 use crate::plugin::state::{
-    PlayerSession, PluginState, compute_player_restrictions, player_has_axiom_perm, send_payload,
+    PluginState, compute_player_restrictions, player_has_axiom_perm, send_payload,
     send_restrictions, send_world_properties, wit_to_uuid,
 };
 use crate::protocol::{
@@ -35,101 +40,22 @@ use crate::protocol::{
 
 const NO_PERM_GOODBYE: &str = "You don't have permission to use Axiom. Give yourself /op or axiom.default (if using a permission plugin)";
 
-pub struct AxiomPlugin {
-    state: OnceLock<Arc<Mutex<PluginState>>>,
-    tasks: Mutex<Vec<u32>>,
+const EVT_CUSTOM_PAYLOAD: u32 = 1;
+const EVT_PLAYER_LEAVE: u32 = 2;
+const EVT_PLAYER_CHANGED_WORLD: u32 = 3;
+const CMD_AXIOMDEBUG: u32 = 1;
+const TASK_RATE_LIMIT: u32 = 1;
+const TASK_HANDSHAKE: u32 = 2;
+
+static STATE: OnceLock<Arc<Mutex<PluginState>>> = OnceLock::new();
+static TASKS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+pub fn log_info(msg: &str) {
+    logging::log(LogLevel::Info, msg);
 }
 
-struct CustomPayloadHandler {
-    state: Arc<Mutex<PluginState>>,
-}
-
-impl EventHandler<PlayerCustomPayloadEvent> for CustomPayloadHandler {
-    async fn handle(&self, server: Server, event: EventRef<'_, PlayerCustomPayloadEvent>) {
-        let Ok(ev) = event.get() else {
-            return;
-        };
-        handle_custom_payload(&self.state, &server, &ev.player, &ev.channel, &ev.data).await;
-    }
-}
-
-struct PlayerLeaveHandler {
-    state: Arc<Mutex<PluginState>>,
-}
-
-impl EventHandler<PlayerLeaveEvent> for PlayerLeaveHandler {
-    async fn handle(&self, _server: Server, event: EventRef<'_, PlayerLeaveEvent>) {
-        let Ok(ev) = event.get() else {
-            return;
-        };
-        let uuid = wit_to_uuid(ev.player.get_id());
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.sessions.remove(&uuid);
-    }
-}
-
-struct PlayerChangedWorldHandler {
-    state: Arc<Mutex<PluginState>>,
-}
-
-impl EventHandler<PlayerChangedWorldEvent> for PlayerChangedWorldHandler {
-    async fn handle(&self, _server: Server, event: EventRef<'_, PlayerChangedWorldEvent>) {
-        let Ok(ev) = event.get() else {
-            return;
-        };
-        let uuid = wit_to_uuid(ev.player.get_id());
-        let world_name = ev.to_world.get_name();
-        let (active, world_props_enabled, annotations_enabled, sync_bytes) = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let active = st.sessions.get(&uuid).is_some_and(|s| s.active);
-            let world_allowed = st.config.is_world_allowed(&world_name);
-            let world_props = st.config.raw.world_properties && world_allowed;
-            let ann = st.config.raw.allow_annotations && world_allowed;
-            let sync = if active && ann {
-                Some(st.get_or_load_annotations(&world_name).encode_full_sync())
-            } else {
-                None
-            };
-            (active, world_props, ann, sync)
-        };
-        if !active {
-            return;
-        }
-        send_world_properties(&ev.player, &ev.to_world, world_props_enabled).await;
-        if annotations_enabled && let Some(bytes) = sync_bytes {
-            send_payload(&ev.player, s2c::ANNOTATION_UPDATE, bytes).await;
-        }
-    }
-}
-
-struct AxiomDebugCommand {
-    state: Arc<Mutex<PluginState>>,
-}
-
-impl CommandHandler for AxiomDebugCommand {
-    async fn handle(
-        &self,
-        sender: CommandSender,
-        _server: Server,
-        _args: ConsumedArgs,
-    ) -> std::result::Result<i32, CommandError> {
-        let summary = {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let active_count = st.sessions.values().filter(|s| s.active).count();
-            let total_sessions = st.sessions.len();
-            format!(
-                "Axiom Pumpkin Plugin v{} | API v{API_VERSION} | MC protocol {PROTOCOL_VERSION} (accepts 778-779) | active players: {active_count}/{total_sessions} | rate limit: {} sections/s | annotations: {} | blueprints: {} | world properties: {} | relight buffer edits: {}",
-                env!("CARGO_PKG_VERSION"),
-                st.config.effective_rate_limit(),
-                st.config.raw.allow_annotations,
-                st.config.raw.blueprint_sharing,
-                st.config.raw.world_properties,
-                st.config.raw.relight_buffer_edits,
-            )
-        };
-        sender.send_message(TextComponent::text(&summary).color_named(NamedColor::Aqua));
-        Ok(1)
-    }
+pub fn log_warn(msg: &str) {
+    logging::log(LogLevel::Warn, msg);
 }
 
 /// Registers every Axiom permission node in Pumpkin's permission registry under the required
@@ -155,7 +81,7 @@ fn register_all_permissions(context: &Context) {
             default: PermissionDefault::Op(PermissionLevel::Two),
             children,
         }) {
-            tracing::warn!("Failed to register permission {node}: {err}");
+            log_warn(&format!("Failed to register permission {node}: {err}"));
         }
     }
 
@@ -165,7 +91,9 @@ fn register_all_permissions(context: &Context) {
         default: PermissionDefault::Op(PermissionLevel::Two),
         children: Vec::new(),
     }) {
-        tracing::warn!("Failed to register permission axiom-pumpkin-plugin:axiom.debug: {err}");
+        log_warn(&format!(
+            "Failed to register permission axiom-pumpkin-plugin:axiom.debug: {err}"
+        ));
     }
 }
 
@@ -193,7 +121,7 @@ async fn tick_rate_limits(state: &Arc<Mutex<PluginState>>, server: &Server) {
         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
         for player in players {
             let uuid = wit_to_uuid(player.get_id());
-            if let Some(session) = st.sessions.get_mut(&uuid)
+            if let Some(session) = st.session_mut(&uuid)
                 && session.active
                 && let Some((add, max)) = session.rate_limiter.tick()
             {
@@ -218,12 +146,14 @@ async fn tick_rate_limits(state: &Arc<Mutex<PluginState>>, server: &Server) {
 /// Time complexity: O(N * P) in online players `N` and Axiom permission count `P`.
 async fn tick_handshakes_and_restrictions(state: &Arc<Mutex<PluginState>>, server: &Server) {
     let players = server.get_all_players();
-    let online_uuids: HashSet<crate::protocol::Uuid> =
+    let mut online_uuids: Vec<crate::protocol::Uuid> =
         players.iter().map(|p| wit_to_uuid(p.get_id())).collect();
+    crate::sort_slice(&mut online_uuids);
 
     let (rate_limit, infinite_reach) = {
         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-        st.sessions.retain(|id, _| online_uuids.contains(id));
+        st.sessions
+            .retain(|(id, _)| online_uuids.binary_search(id).is_ok());
         (
             st.config.effective_rate_limit(),
             st.config.raw.infinite_reach_limit,
@@ -238,7 +168,7 @@ async fn tick_handshakes_and_restrictions(state: &Arc<Mutex<PluginState>>, serve
         let has_use = player_has_axiom_perm(&player, AxiomPermission::Use).await;
         let is_active = {
             let st = state.lock().unwrap_or_else(|e| e.into_inner());
-            st.sessions.get(&uuid).is_some_and(|s| s.active)
+            st.session(&uuid).is_some_and(|s| s.active)
         };
         let snapshot = if is_active && has_use {
             Some(compute_player_restrictions(&player, infinite_reach).await)
@@ -246,14 +176,13 @@ async fn tick_handshakes_and_restrictions(state: &Arc<Mutex<PluginState>>, serve
             None
         };
 
-        // Re-check player presence after `.await` so disconnected players do not leak sessions.
         let still_online = server
             .get_all_players()
             .iter()
             .any(|p| wit_to_uuid(p.get_id()) == uuid);
         if !still_online {
             let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-            st.sessions.remove(&uuid);
+            st.remove_session(&uuid);
             continue;
         }
 
@@ -267,10 +196,7 @@ async fn tick_handshakes_and_restrictions(state: &Arc<Mutex<PluginState>>, serve
 
         let action = {
             let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-            let session = st
-                .sessions
-                .entry(uuid)
-                .or_insert_with(|| PlayerSession::new(rate_limit));
+            let session = st.session_or_insert(uuid, rate_limit);
 
             if session.active {
                 if !has_use {
@@ -325,15 +251,210 @@ async fn tick_handshakes_and_restrictions(state: &Arc<Mutex<PluginState>>, serve
     }
 }
 
-impl Plugin for AxiomPlugin {
-    fn new() -> Self {
-        Self {
-            state: OnceLock::new(),
-            tasks: Mutex::new(Vec::new()),
+struct AxiomComponent;
+
+impl wit::Guest for AxiomComponent {
+    fn init_plugin() {}
+
+    async fn on_load(context: Context) -> Result<(), String> {
+        let data_folder = PathBuf::from(context.get_data_folder());
+        let state = Arc::new(Mutex::new(PluginState::init(data_folder)));
+        let _ = STATE.set(state);
+
+        register_all_permissions(&context);
+
+        context.register_event(
+            EVT_CUSTOM_PAYLOAD,
+            EventType::PlayerCustomPayload,
+            EventPriority::Normal,
+            false,
+        );
+        context.register_event(
+            EVT_PLAYER_LEAVE,
+            EventType::PlayerLeave,
+            EventPriority::Normal,
+            false,
+        );
+        context.register_event(
+            EVT_PLAYER_CHANGED_WORLD,
+            EventType::PlayerChangedWorld,
+            EventPriority::Normal,
+            false,
+        );
+
+        let debug_cmd = Command::new(
+            &["axiomdebug".to_owned(), "axiompumpkindebug".to_owned()],
+            "Shows Axiom Pumpkin Plugin status and configuration.",
+        )
+        .execute_with_handler_id(CMD_AXIOMDEBUG);
+        context
+            .register_command(debug_cmd, "axiom.debug".into())
+            .await;
+
+        let t1 = host_scheduler::schedule_repeating_task(TASK_RATE_LIMIT, 1, 1);
+        let t2 = host_scheduler::schedule_repeating_task(TASK_HANDSHAKE, 20, 20);
+        {
+            let mut tasks = TASKS.lock().unwrap_or_else(|e| e.into_inner());
+            tasks.push(t1);
+            tasks.push(t2);
+        }
+
+        log_info(&format!(
+            "Axiom Pumpkin Plugin v{} loaded (Axiom API v{API_VERSION}, MC protocol {PROTOCOL_VERSION}, accepts 778-779)",
+            env!("CARGO_PKG_VERSION")
+        ));
+        Ok(())
+    }
+
+    async fn on_unload(_context: Context) -> Result<(), String> {
+        let ids: Vec<u32> = {
+            let mut tasks = TASKS.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *tasks)
+        };
+        for id in ids {
+            host_scheduler::cancel_task(id);
+        }
+        log_info("Axiom Pumpkin Plugin unloaded");
+        Ok(())
+    }
+
+    async fn handle_event(event_id: u32, server: Server, event: &Event) {
+        let Some(state) = STATE.get() else {
+            return;
+        };
+        match event_id {
+            EVT_CUSTOM_PAYLOAD => {
+                if let Ok(ev) = event.get_player_custom_payload() {
+                    handle_custom_payload(state, &server, &ev.player, &ev.channel, &ev.data).await;
+                }
+            }
+            EVT_PLAYER_LEAVE => {
+                if let Ok(ev) = event.get_player_leave() {
+                    let uuid = wit_to_uuid(ev.player.get_id());
+                    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.remove_session(&uuid);
+                }
+            }
+            EVT_PLAYER_CHANGED_WORLD => {
+                let Ok(ev) = event.get_player_changed_world() else {
+                    return;
+                };
+                let uuid = wit_to_uuid(ev.player.get_id());
+                let world_name = ev.to_world.get_name();
+                let (active, world_props_enabled, annotations_enabled, sync_bytes) = {
+                    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                    let active = st.session(&uuid).is_some_and(|s| s.active);
+                    let world_allowed = st.config.is_world_allowed(&world_name);
+                    let world_props = st.config.raw.world_properties && world_allowed;
+                    let ann = st.config.raw.allow_annotations && world_allowed;
+                    let sync = if active && ann {
+                        Some(st.get_or_load_annotations(&world_name).encode_full_sync())
+                    } else {
+                        None
+                    };
+                    (active, world_props, ann, sync)
+                };
+                if !active {
+                    return;
+                }
+                send_world_properties(&ev.player, &ev.to_world, world_props_enabled).await;
+                if annotations_enabled && let Some(bytes) = sync_bytes {
+                    send_payload(&ev.player, s2c::ANNOTATION_UPDATE, bytes).await;
+                }
+            }
+            _ => {}
         }
     }
 
-    fn metadata(&self) -> PluginMetadata {
+    async fn handle_command(
+        command_id: u32,
+        sender: CommandSender,
+        _server: Server,
+        _args: ConsumedArgs,
+    ) -> Result<i32, CommandError> {
+        if command_id != CMD_AXIOMDEBUG {
+            return Ok(0);
+        }
+        let Some(state) = STATE.get() else {
+            return Ok(0);
+        };
+        let summary = {
+            let st = state.lock().unwrap_or_else(|e| e.into_inner());
+            let active_count = st.sessions.iter().filter(|(_, s)| s.active).count();
+            let total_sessions = st.sessions.len();
+            format!(
+                "Axiom Pumpkin Plugin v{} | API v{API_VERSION} | MC protocol {PROTOCOL_VERSION} (accepts 778-779) | active players: {active_count}/{total_sessions} | rate limit: {} sections/s | annotations: {} | blueprints: {} | world properties: {} | relight buffer edits: {}",
+                env!("CARGO_PKG_VERSION"),
+                st.config.effective_rate_limit(),
+                st.config.raw.allow_annotations,
+                st.config.raw.blueprint_sharing,
+                st.config.raw.world_properties,
+                st.config.raw.relight_buffer_edits,
+            )
+        };
+        sender.send_message(TextComponent::text(&summary).color_named(NamedColor::Aqua));
+        Ok(1)
+    }
+
+    async fn handle_command_suggestion(
+        _handler_id: u32,
+        _sender: CommandSender,
+        _server: Server,
+        request: SuggestionRequest,
+    ) -> CommandSuggestions {
+        CommandSuggestions {
+            start: request.start,
+            length: 0,
+            values: Vec::new(),
+        }
+    }
+
+    async fn handle_task(handler_id: u32, server: Server) {
+        let Some(state) = STATE.get() else {
+            return;
+        };
+        match handler_id {
+            TASK_RATE_LIMIT => tick_rate_limits(state, &server).await,
+            TASK_HANDSHAKE => tick_handshakes_and_restrictions(state, &server).await,
+            _ => {}
+        }
+    }
+
+    async fn handle_ipc_message(
+        _sender: PluginId,
+        _message: IpcMessage,
+    ) -> Result<IpcMessage, String> {
+        Err("this plugin cannot receive messages".into())
+    }
+
+    async fn handle_ai_goal_can_start(_goal_id: u32, _server: Server, _entity: Entity) -> bool {
+        false
+    }
+
+    async fn handle_ai_goal_should_continue(
+        _goal_id: u32,
+        _server: Server,
+        _entity: Entity,
+    ) -> bool {
+        false
+    }
+
+    async fn handle_ai_goal_start(_goal_id: u32, _server: Server, _entity: Entity) {}
+
+    async fn handle_ai_goal_tick(_goal_id: u32, _server: Server, _entity: Entity) {}
+
+    async fn handle_ai_goal_stop(_goal_id: u32, _server: Server, _entity: Entity) {}
+
+    async fn handle_generate_phase(
+        _generator_id: u32,
+        _phase: GenerationPhase,
+        _chunk: ChunkBuffer,
+    ) {
+    }
+}
+
+impl wit::exports::pumpkin::plugin::metadata::Guest for AxiomComponent {
+    fn get_metadata() -> PluginMetadata {
         PluginMetadata {
             name: "axiom-pumpkin-plugin".into(),
             version: env!("CARGO_PKG_VERSION").into(),
@@ -346,87 +467,24 @@ impl Plugin for AxiomPlugin {
             ],
         }
     }
+}
 
-    async fn on_load(&self, context: Context) -> Result<()> {
-        let data_folder = PathBuf::from(context.get_data_folder());
-        let state = Arc::new(Mutex::new(PluginState::init(data_folder)));
-        let _ = self.state.set(Arc::clone(&state));
-
-        register_all_permissions(&context);
-
-        context.register_event_handler(
-            CustomPayloadHandler {
-                state: Arc::clone(&state),
-            },
-            EventPriority::Normal,
-            false,
-        );
-        context.register_event_handler(
-            PlayerLeaveHandler {
-                state: Arc::clone(&state),
-            },
-            EventPriority::Normal,
-            false,
-        );
-        context.register_event_handler(
-            PlayerChangedWorldHandler {
-                state: Arc::clone(&state),
-            },
-            EventPriority::Normal,
-            false,
-        );
-
-        let debug_cmd = Command::new(
-            &["axiomdebug".to_owned(), "axiompumpkindebug".to_owned()],
-            "Shows Axiom Pumpkin Plugin status and configuration.",
-        )
-        .execute(AxiomDebugCommand {
-            state: Arc::clone(&state),
-        });
-        context
-            .register_command(debug_cmd, "axiom.debug".into())
-            .await;
-
-        let state_1t = Arc::clone(&state);
-        let t1 = scheduler::schedule_repeating_task(1, 1, move |server| {
-            let st = Arc::clone(&state_1t);
-            async move {
-                tick_rate_limits(&st, &server).await;
-            }
-        });
-
-        let state_20t = Arc::clone(&state);
-        let t2 = scheduler::schedule_repeating_task(20, 20, move |server| {
-            let st = Arc::clone(&state_20t);
-            async move {
-                tick_handshakes_and_restrictions(&st, &server).await;
-            }
-        });
-
-        {
-            let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
-            tasks.push(t1);
-            tasks.push(t2);
-        }
-
-        tracing::info!(
-            "Axiom Pumpkin Plugin v{} loaded (Axiom API v{API_VERSION}, MC protocol {PROTOCOL_VERSION}, accepts 778-779)",
-            env!("CARGO_PKG_VERSION")
-        );
-        Ok(())
+impl wit::exports::pumpkin::plugin::gametest_callbacks::Guest for AxiomComponent {
+    fn invoke_void(_callback: VoidCallbackId) {}
+    fn invoke_test(_callback: TestCallbackId, _test: Test) {}
+    async fn invoke_async_test(_callback: AsyncTestCallbackId, _test: Test) {}
+    fn invoke_block_predicate(
+        _callback: BlockPredicateCallbackId,
+        _permutation: BlockPermutation,
+    ) -> bool {
+        false
     }
-
-    async fn on_unload(&self, _context: Context) -> Result<()> {
-        let ids: Vec<u32> = {
-            let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut *tasks)
-        };
-        for id in ids {
-            scheduler::cancel_task(id);
-        }
-        tracing::info!("Axiom Pumpkin Plugin unloaded");
-        Ok(())
+    fn invoke_entity_predicate(
+        _callback: EntityPredicateCallbackId,
+        _entity: &Entity,
+    ) -> bool {
+        false
     }
 }
 
-register_plugin!(AxiomPlugin);
+wit::export!(AxiomComponent with_types_in wit);

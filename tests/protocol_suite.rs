@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -15,7 +14,9 @@ use axiom_pumpkin_plugin::{
         encode_s2c_blueprint_manifest, read_bp_manifest_entry, sanitize_blueprint_relative_path,
     },
     config::{AxiomConfig, CompiledConfig},
-    permissions::{AxiomPermission, build_restriction_snapshot, evaluate_permission},
+    permissions::{
+        AxiomPermission, PermissionOverrides, build_restriction_snapshot, evaluate_permission,
+    },
     protocol::{
         API_VERSION, BlockPos, BufReader, BufWriter, MIN_POSITION_LONG, PROTOCOL_VERSION,
         TUNNEL_BUFFER_FLAG_FIRST, TUNNEL_BUFFER_FLAG_LAST, TUNNEL_PACKET_FLAG_ZSTD_COMPRESSED,
@@ -680,7 +681,7 @@ fn blueprint_bp_v2_roundtrip_manifest_and_path_sanitization() {
 #[test]
 fn permissions_restrictions_config_rate_limit_and_biomes() {
     // OP gets axiom.all unless explicitly denied
-    let mut explicit = HashMap::new();
+    let mut explicit = PermissionOverrides::new();
     explicit.insert(AxiomPermission::EntityDelete, false);
     assert!(evaluate_permission(AxiomPermission::Use, &explicit, true));
     assert!(!evaluate_permission(
@@ -693,7 +694,7 @@ fn permissions_restrictions_config_rate_limit_and_biomes() {
     assert_eq!(snap.denied, vec!["axiom.entity.delete"]);
 
     // Non-OP with axiom.default serialises wire name as "axiom.*"
-    let mut non_op = HashMap::new();
+    let mut non_op = PermissionOverrides::new();
     non_op.insert(AxiomPermission::Default, true);
     let snap2 = build_restriction_snapshot(&non_op, false, 128);
     assert_eq!(snap2.allowed, vec!["axiom.*"]);
@@ -759,8 +760,10 @@ fn permissions_restrictions_config_rate_limit_and_biomes() {
 
 #[test]
 fn safety_limits_and_regression_guards() {
-    use axiom_pumpkin_plugin::{blueprints::BLUEPRINT_MAGIC, protocol::ProtocolError};
-    use flate2::{Compression, write::GzEncoder};
+    use axiom_pumpkin_plugin::{
+        blueprints::{BLUEPRINT_MAGIC, gzip_compress, gzip_decompress_with_limit},
+        protocol::ProtocolError,
+    };
 
     // 1. Gzip bomb in .bp file is rejected instead of exhausting memory
     let mut header_buf = BufWriter::new();
@@ -779,12 +782,14 @@ fn safety_limits_and_regression_guards() {
     write_named_compound(&mut header_buf, &header_nbt);
     let header_bytes = header_buf.into_bytes();
 
-    let mut gz = GzEncoder::new(Vec::new(), Compression::best());
-    let chunk = vec![0u8; 1024 * 1024];
-    for _ in 0..17 {
-        gz.write_all(&chunk).unwrap();
-    }
-    let bomb_body = gz.finish().unwrap();
+    let bomb_body = gzip_compress(&vec![0u8; 17 * 1024 * 1024]);
+    assert!(matches!(
+        gzip_decompress_with_limit(&bomb_body, 1024),
+        Err(ProtocolError::LimitExceeded {
+            what: "blueprint_body_gzip",
+            ..
+        })
+    ));
 
     let mut bp_file = BufWriter::new();
     bp_file.write_i32(BLUEPRINT_MAGIC);
@@ -842,7 +847,7 @@ fn safety_limits_and_regression_guards() {
     assert!(!bad_bl.is_world_allowed("overworld"));
 
     // 5. Re-allowed child under denied parent when OP/has_all is true
-    let mut explicit = HashMap::new();
+    let mut explicit = PermissionOverrides::new();
     explicit.insert(AxiomPermission::Entity, false);
     explicit.insert(AxiomPermission::EntitySpawn, true);
     let snap = build_restriction_snapshot(&explicit, true, 256);
@@ -891,4 +896,97 @@ fn safety_limits_and_regression_guards() {
     assert!(store.apply(&actions));
     assert!(store.encode_full_sync().len() <= 900_000);
     assert!(store.len() < 10);
+}
+
+#[test]
+fn flat_toml_parser_and_rfc1952_gzip_edge_cases() {
+    use axiom_pumpkin_plugin::{
+        blueprints::{gzip_compress, gzip_decompress_with_limit},
+        config::MismatchAction,
+    };
+
+    // Flat TOML with BOM, comments, underscores in ints, literal & escaped strings, multi-line arrays,
+    // trailing commas, and unknown keys (including nested arrays).
+    let sample = "\u{FEFF}# Header comment\n\
+        block_buffer_rate_limit = 2_048 # inline comment\n\
+        infinite_reach_limit = -1\n\
+        allow_annotations = false\n\
+        unsupported_axiom_version = 'kick'\n\
+        incompatible_data_version = \"ignore\"\n\
+        future_unknown_int = 42\n\
+        future_unknown_array = [1, [2, 3], \"[ignored]\"] # nested unknown array\n\
+        whitelist_world_regex = [\n\
+            '^build_\\d+$', # literal string keeps backslashes\n\
+            \"creative_\\u0041\", # basic string decodes unicode escape\n\
+        ]\n\
+        disallowed_blocks = [\"minecraft:command_block\", \"bedrock\"]\n";
+
+    let parsed = CompiledConfig::from_toml(sample).unwrap();
+    assert_eq!(parsed.raw.block_buffer_rate_limit, 2048);
+    assert_eq!(parsed.raw.infinite_reach_limit, -1);
+    assert!(!parsed.raw.allow_annotations);
+    assert_eq!(parsed.raw.unsupported_axiom_version, MismatchAction::Kick);
+    assert_eq!(parsed.raw.incompatible_data_version, MismatchAction::Ignore);
+    assert!(parsed.is_world_allowed("build_42"));
+    assert!(parsed.is_world_allowed("creative_A"));
+    assert!(!parsed.is_world_allowed("survival"));
+    assert!(parsed.is_block_disallowed("command_block"));
+    assert!(parsed.is_block_disallowed("minecraft:bedrock"));
+
+    // Pretty-printed defaults round-trip cleanly.
+    let defaults = CompiledConfig::compile(AxiomConfig::default());
+    let rendered = defaults.to_toml_pretty().unwrap();
+    let reparsed = CompiledConfig::from_toml(&rendered).unwrap();
+    assert_eq!(
+        reparsed.raw.block_buffer_rate_limit,
+        defaults.raw.block_buffer_rate_limit
+    );
+    assert_eq!(
+        reparsed.raw.maximum_tunnel_packet_size,
+        defaults.raw.maximum_tunnel_packet_size
+    );
+
+    // Malformed TOML is rejected cleanly.
+    assert!(CompiledConfig::from_toml("allow_annotations = maybe").is_err());
+    assert!(CompiledConfig::from_toml("block_buffer_rate_limit = 10 trailing").is_err());
+    assert!(CompiledConfig::from_toml("unsupported_axiom_version = \"explode\"").is_err());
+    assert!(CompiledConfig::from_toml("disallowed_blocks = [\"unterminated").is_err());
+
+    // RFC 1952 gzip round-trip, corruption detection, and optional header flags (FEXTRA+FNAME+FCOMMENT+FHCRC).
+    let payload = b"Axiom blueprint payload with repeated blocks repeated blocks repeated blocks!";
+    let mut gz = gzip_compress(payload);
+    assert_eq!(gzip_decompress_with_limit(&gz, 4096).unwrap(), payload);
+
+    // Flip a CRC byte -> must reject.
+    let crc_idx = gz.len() - 6;
+    gz[crc_idx] ^= 0xFF;
+    assert!(gzip_decompress_with_limit(&gz, 4096).is_err());
+    gz[crc_idx] ^= 0xFF;
+
+    // Interop with system `gzip` CLI (which emits FNAME / OS flags).
+    if let Ok(mut child) = Command::new("gzip")
+        .args(["-c", "-n"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+    {
+        child.stdin.as_mut().unwrap().write_all(payload).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(
+            gzip_decompress_with_limit(&out.stdout, 4096).unwrap(),
+            payload
+        );
+    }
+    if let Ok(mut child) = Command::new("gzip")
+        .args(["-dc"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+    {
+        child.stdin.as_mut().unwrap().write_all(&gz).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, payload);
+    }
 }

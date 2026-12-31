@@ -203,7 +203,11 @@ pub fn entity_type_key(et: EntityType) -> &'static str {
 ///
 /// Time complexity: O(E) in entity type count `E` (`E = 162`).
 pub fn entity_type_to_id(et: EntityType) -> String {
-    format!("minecraft:{}", entity_type_key(et))
+    let key = entity_type_key(et);
+    let mut out = String::with_capacity("minecraft:".len() + key.len());
+    out.push_str("minecraft:");
+    out.push_str(key);
+    out
 }
 
 /// Applies supported entity and display-entity NBT fields to a Pumpkin [`Entity`].

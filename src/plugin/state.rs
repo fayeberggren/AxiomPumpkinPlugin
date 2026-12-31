@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -16,7 +15,10 @@ use pumpkin_plugin_api::{
 use crate::annotations::WorldAnnotations;
 use crate::blueprints::{BlueprintHeader, encode_s2c_blueprint_manifest, read_bp_manifest_entry};
 use crate::config::{AxiomConfig, CompiledConfig};
-use crate::permissions::{AxiomPermission, RestrictionSnapshot, build_restriction_snapshot};
+use crate::permissions::{
+    AxiomPermission, PermissionOverrides, RestrictionSnapshot, build_restriction_snapshot,
+};
+use crate::plugin::log_warn;
 use crate::protocol::{
     BufWriter, MAX_HEIGHTMAP_BYTES, Uuid, c2s,
     packets::{
@@ -70,8 +72,8 @@ impl PlayerSession {
 pub struct PluginState {
     pub config: CompiledConfig,
     pub data_folder: PathBuf,
-    pub sessions: HashMap<Uuid, PlayerSession>,
-    pub annotations: HashMap<String, WorldAnnotations>,
+    pub sessions: Vec<(Uuid, PlayerSession)>,
+    pub annotations: Vec<(String, WorldAnnotations)>,
     pub void_air_state_id: u32,
     pub structure_void_state_id: u32,
     pub max_block_state_id: usize,
@@ -96,11 +98,53 @@ impl PluginState {
         Self {
             config,
             data_folder,
-            sessions: HashMap::new(),
-            annotations: HashMap::new(),
+            sessions: Vec::new(),
+            annotations: Vec::new(),
             void_air_state_id,
             structure_void_state_id,
             max_block_state_id,
+        }
+    }
+
+    /// Looks up a player session by `uuid` (sessions are kept sorted by `Uuid`).
+    ///
+    /// Time complexity: O(log N) in online session count `N`.
+    pub fn session(&self, uuid: &Uuid) -> Option<&PlayerSession> {
+        self.sessions
+            .binary_search_by_key(uuid, |&(id, _)| id)
+            .ok()
+            .map(|i| &self.sessions[i].1)
+    }
+
+    /// Looks up a mutable player session by `uuid`.
+    ///
+    /// Time complexity: O(log N) in online session count `N`.
+    pub fn session_mut(&mut self, uuid: &Uuid) -> Option<&mut PlayerSession> {
+        self.sessions
+            .binary_search_by_key(uuid, |&(id, _)| id)
+            .ok()
+            .map(|i| &mut self.sessions[i].1)
+    }
+
+    /// Looks up or inserts a player session keeping `sessions` sorted by `Uuid`.
+    ///
+    /// Time complexity: O(log N) lookup, O(N) on new player insert.
+    pub fn session_or_insert(&mut self, uuid: Uuid, rate_limit: i32) -> &mut PlayerSession {
+        match self.sessions.binary_search_by_key(&uuid, |&(id, _)| id) {
+            Ok(i) => &mut self.sessions[i].1,
+            Err(i) => {
+                self.sessions.insert(i, (uuid, PlayerSession::new(rate_limit)));
+                &mut self.sessions[i].1
+            }
+        }
+    }
+
+    /// Removes a player session by `uuid`.
+    ///
+    /// Time complexity: O(N) in online session count `N`.
+    pub fn remove_session(&mut self, uuid: &Uuid) {
+        if let Ok(i) = self.sessions.binary_search_by_key(uuid, |&(id, _)| id) {
+            self.sessions.remove(i);
         }
     }
 
@@ -135,10 +179,12 @@ impl PluginState {
     }
 
     pub fn get_or_load_annotations(&mut self, world_name: &str) -> &mut WorldAnnotations {
-        let data_folder = &self.data_folder;
-        self.annotations
-            .entry(world_name.to_owned())
-            .or_insert_with(|| load_world_annotations(data_folder, world_name))
+        if let Some(pos) = self.annotations.iter().position(|(k, _)| k == world_name) {
+            return &mut self.annotations[pos].1;
+        }
+        let loaded = load_world_annotations(&self.data_folder, world_name);
+        self.annotations.push((world_name.to_owned(), loaded));
+        &mut self.annotations.last_mut().unwrap().1
     }
 }
 
@@ -148,18 +194,14 @@ pub fn load_or_create_config(data_folder: &Path) -> CompiledConfig {
         Ok(content) => match CompiledConfig::from_toml(&content) {
             Ok(cfg) => return cfg,
             Err(err) => {
-                tracing::warn!(
-                    "Failed to parse {}: {err}; using defaults without overwriting file",
-                    config_path.display()
-                );
+                log_warn(&format!(
+                    "Failed to parse config.toml: {err}; using defaults without overwriting file"
+                ));
                 return CompiledConfig::compile(AxiomConfig::default());
             }
         },
         Err(err) if err.kind() != io::ErrorKind::NotFound => {
-            tracing::warn!(
-                "Failed to read {}: {err}; using defaults",
-                config_path.display()
-            );
+            log_warn(&format!("Failed to read config.toml: {err}; using defaults"));
             return CompiledConfig::compile(AxiomConfig::default());
         }
         Err(_) => {}
@@ -170,13 +212,13 @@ pub fn load_or_create_config(data_folder: &Path) -> CompiledConfig {
     if let Ok(rendered) = compiled.to_toml_pretty()
         && let Err(err) = fs::write(&config_path, rendered)
     {
-        tracing::warn!("Could not write default {}: {err}", config_path.display());
+        log_warn(&format!("Could not write default config.toml: {err}"));
     }
     compiled
 }
 
 fn annotations_file_path(data_folder: &Path, world_name: &str) -> PathBuf {
-    let safe: String = world_name
+    let mut safe: String = world_name
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
@@ -186,7 +228,8 @@ fn annotations_file_path(data_folder: &Path, world_name: &str) -> PathBuf {
             }
         })
         .collect();
-    data_folder.join("annotations").join(format!("{safe}.bin"))
+    safe.push_str(".bin");
+    data_folder.join("annotations").join(safe)
 }
 
 fn load_world_annotations(data_folder: &Path, world_name: &str) -> WorldAnnotations {
@@ -195,11 +238,10 @@ fn load_world_annotations(data_folder: &Path, world_name: &str) -> WorldAnnotati
         return WorldAnnotations::new();
     };
     if meta.len() > MAX_ANNOTATION_FILE_BYTES {
-        tracing::warn!(
-            "Skipping oversized annotation file {} ({} bytes)",
-            path.display(),
+        log_warn(&format!(
+            "Skipping oversized annotation file for {world_name} ({} bytes)",
             meta.len()
-        );
+        ));
         return WorldAnnotations::new();
     }
     let Ok(bytes) = fs::read(&path) else {
@@ -208,7 +250,9 @@ fn load_world_annotations(data_folder: &Path, world_name: &str) -> WorldAnnotati
     match WorldAnnotations::load_bytes(&bytes) {
         Ok(store) => store,
         Err(err) => {
-            tracing::warn!("Failed to load annotations from {}: {err}", path.display());
+            log_warn(&format!(
+                "Failed to load annotations for {world_name}: {err}"
+            ));
             WorldAnnotations::new()
         }
     }
@@ -220,7 +264,9 @@ pub fn save_world_annotations_bytes(data_folder: &Path, world_name: &str, bytes:
         let _ = fs::create_dir_all(parent);
     }
     if let Err(err) = fs::write(&path, bytes) {
-        tracing::warn!("Failed to save annotations to {}: {err}", path.display());
+        log_warn(&format!(
+            "Failed to save annotations for {world_name}: {err}"
+        ));
     }
 }
 
@@ -267,7 +313,7 @@ pub async fn compute_player_restrictions(
     player: &Player,
     infinite_reach_limit: i32,
 ) -> RestrictionSnapshot {
-    let mut effective = HashMap::with_capacity(AxiomPermission::ALL_VARIANTS.len());
+    let mut effective = PermissionOverrides::new();
     for &perm in AxiomPermission::ALL_VARIANTS {
         let val = player_has_axiom_perm(player, perm).await;
         effective.insert(perm, val);
@@ -357,7 +403,7 @@ pub fn scan_blueprint_manifest(
     let root = data_folder.join("blueprints");
     let mut entries = Vec::new();
     collect_blueprints(&root, &root, 0, max_nbt_bytes, &mut entries);
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    crate::sort_by(&mut entries, |a, b| a.0.cmp(&b.0));
     entries
 }
 
@@ -392,7 +438,10 @@ fn collect_blueprints(
                 continue;
             };
             let rel_str = rel.to_string_lossy().replace('\\', "/");
-            let key = format!("/{}", rel_str.trim_end_matches(".bp"));
+            let stripped = rel_str.strip_suffix(".bp").unwrap_or(&rel_str);
+            let mut key = String::with_capacity(1 + stripped.len());
+            key.push('/');
+            key.push_str(stripped);
             if let Ok(bytes) = fs::read(&path)
                 && let Ok((header, thumb)) = read_bp_manifest_entry(&bytes, max_nbt_bytes)
             {
@@ -448,7 +497,7 @@ pub async fn send_server_heightmaps(player: &Player, data_folder: &Path) {
             files.push((name.to_owned(), bytes));
         }
     }
-    files.sort_by(|a, b| a.0.cmp(&b.0));
+    crate::sort_by(&mut files, |a, b| a.0.cmp(&b.0));
     for (name, bytes) in files {
         send_payload(
             player,

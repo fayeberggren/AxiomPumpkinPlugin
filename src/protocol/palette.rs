@@ -1,6 +1,3 @@
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
-
 use super::{BufReader, BufWriter, ProtoResult, ProtocolError};
 
 /// Number of block entries in one 16x16x16 chunk section.
@@ -302,22 +299,28 @@ fn write_paletted_container(
 
     let max_indirect_entries = 1usize << max_indirect_bits;
     let mut palette: Vec<u32> = Vec::new();
-    let mut index_map = HashMap::<u32, u32>::new();
     let mut mapped = Vec::with_capacity(entries.len());
     let mut use_direct = false;
+    let mut last: Option<(u32, u32)> = None;
 
     for &val in entries {
-        let pal_idx = match index_map.entry(val) {
-            Entry::Occupied(e) => *e.get(),
-            Entry::Vacant(e) => {
-                if palette.len() >= max_indirect_entries {
-                    use_direct = true;
-                    break;
-                }
-                let idx = palette.len() as u32;
-                palette.push(val);
-                *e.insert(idx)
+        let pal_idx = if let Some((lv, li)) = last
+            && lv == val
+        {
+            li
+        } else if let Some(pos) = palette.iter().position(|&x| x == val) {
+            let idx = pos as u32;
+            last = Some((val, idx));
+            idx
+        } else {
+            if palette.len() >= max_indirect_entries {
+                use_direct = true;
+                break;
             }
+            let idx = palette.len() as u32;
+            palette.push(val);
+            last = Some((val, idx));
+            idx
         };
         mapped.push(pal_idx);
     }

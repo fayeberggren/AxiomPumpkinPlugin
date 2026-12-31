@@ -1,8 +1,4 @@
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
-use std::io::{Read, Write};
-
-use flate2::{Compression, read::GzDecoder, write::GzEncoder};
+use miniz_oxide::inflate::TINFLStatus;
 
 use crate::block_entities::block_entity_id_for_block;
 use crate::protocol::{
@@ -206,19 +202,20 @@ pub fn sanitize_blueprint_relative_path(raw_path: &str, require_bp_ext: bool) ->
     if require_bp_ext && !trimmed.ends_with(".bp") {
         return None;
     }
-    let mut parts = Vec::new();
+    let mut joined = String::with_capacity(trimmed.len() + 3);
     for seg in trimmed.split('/') {
         if seg.is_empty() || seg == "." || seg == ".." {
             return None;
         }
-        parts.push(seg);
+        if !joined.is_empty() {
+            joined.push('/');
+        }
+        joined.push_str(seg);
     }
-    let joined = parts.join("/");
     if !require_bp_ext && !joined.ends_with(".bp") {
-        Some(format!("{joined}.bp"))
-    } else {
-        Some(joined)
+        joined.push_str(".bp");
     }
+    Some(joined)
 }
 
 /// Resolved block state metadata `(name, properties)` used when converting between `.bp` NBT palettes
@@ -251,11 +248,10 @@ pub fn encode_bp_file(
     out.write_bytes(&bp.thumbnail);
 
     // BlockRegion NBT
-    let mut section_lookup: HashMap<BlockPos, &PalettedSection> =
-        HashMap::with_capacity(bp.sections.len());
+    let mut section_lookup: Vec<(i64, &PalettedSection)> = Vec::with_capacity(bp.sections.len());
     let mut regions = Vec::with_capacity(bp.sections.len());
     for (pos, sec) in &bp.sections {
-        section_lookup.insert(*pos, sec);
+        section_lookup.push((pos.as_long(), sec));
         let mut region = NbtCompound::new();
         region.insert("X", NbtTag::Int(pos.x));
         region.insert("Y", NbtTag::Int(pos.y));
@@ -266,16 +262,18 @@ pub fn encode_bp_file(
         );
         regions.push(NbtTag::Compound(region));
     }
+    crate::sort_by(&mut section_lookup, |a, b| a.0.cmp(&b.0));
 
     // BlockEntities NBT
     let total_be_limit = max_nbt_bytes.max(16 * 1024 * 1024);
     let mut total_be_bytes = 0usize;
     let mut be_list = Vec::with_capacity(bp.block_entities.len());
     for (pos, compressed_be) in &bp.block_entities {
-        let sec_pos = BlockPos::new(pos.x >> 4, pos.y >> 4, pos.z >> 4);
-        let Some(sec) = section_lookup.get(&sec_pos) else {
+        let sec_pos = BlockPos::new(pos.x >> 4, pos.y >> 4, pos.z >> 4).as_long();
+        let Ok(idx) = section_lookup.binary_search_by_key(&sec_pos, |&(k, _)| k) else {
             continue;
         };
+        let sec = section_lookup[idx].1;
         let state_id = sec.get(block_section_index(
             (pos.x & 15) as usize,
             (pos.y & 15) as usize,
@@ -312,16 +310,122 @@ pub fn encode_bp_file(
 
     let mut raw_body = BufWriter::new();
     write_named_compound(&mut raw_body, &body);
-    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
-    gz.write_all(raw_body.as_slice())
-        .map_err(|e| ProtocolError::InvalidData(format!("gzip compress blueprint failed: {e}")))?;
-    let compressed_body = gz
-        .finish()
-        .map_err(|e| ProtocolError::InvalidData(format!("gzip finish blueprint failed: {e}")))?;
+    let compressed_body = gzip_compress(raw_body.as_slice());
 
     out.write_i32(compressed_body.len() as i32);
     out.write_bytes(&compressed_body);
     Ok(out.into_bytes())
+}
+
+/// Computes IEEE 802.3 CRC-32 (RFC 1952 gzip checksum, polynomial `0xEDB8_8320`).
+///
+/// Time complexity: O(n) in `data.len()`.
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Wraps raw DEFLATE output from `miniz_oxide` in a standard RFC 1952 gzip stream.
+///
+/// Time complexity: O(n) in `raw.len()`.
+pub fn gzip_compress(raw: &[u8]) -> Vec<u8> {
+    let deflated = miniz_oxide::deflate::compress_to_vec(raw, 6);
+    let mut out = Vec::with_capacity(10 + deflated.len() + 8);
+    // RFC 1952 header: ID1=0x1f, ID2=0x8b, CM=8 (deflate), FLG=0, MTIME=0, XFL=0, OS=255
+    out.extend_from_slice(&[0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0, 0xFF]);
+    out.extend_from_slice(&deflated);
+    out.extend_from_slice(&crc32_ieee(raw).to_le_bytes());
+    out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+    out
+}
+
+/// Decodes a single-member RFC 1952 gzip stream up to `limit` uncompressed bytes, verifying
+/// CRC-32 and ISIZE.
+///
+/// Time complexity: O(n) in the decompressed length `n`.
+pub fn gzip_decompress_with_limit(compressed: &[u8], limit: usize) -> ProtoResult<Vec<u8>> {
+    if compressed.len() < 18 || compressed[0] != 0x1F || compressed[1] != 0x8B {
+        return Err(ProtocolError::InvalidData("invalid gzip header".into()));
+    }
+    if compressed[2] != 8 {
+        return Err(ProtocolError::InvalidData(
+            "unsupported gzip compression method".into(),
+        ));
+    }
+    let flg = compressed[3];
+    if (flg & 0xE0) != 0 {
+        return Err(ProtocolError::InvalidData(
+            "invalid gzip reserved flags".into(),
+        ));
+    }
+    let trailer_start = compressed.len() - 8;
+    let mut pos = 10usize;
+    if (flg & 0x04) != 0 {
+        // FEXTRA
+        if pos + 2 > trailer_start {
+            return Err(ProtocolError::UnexpectedEof);
+        }
+        let xlen = u16::from_le_bytes([compressed[pos], compressed[pos + 1]]) as usize;
+        pos = pos.saturating_add(2).saturating_add(xlen);
+    }
+    for flag in [0x08u8, 0x10u8] {
+        // FNAME, then FCOMMENT (each NUL-terminated)
+        if (flg & flag) != 0 {
+            let Some(rel) = compressed
+                .get(pos..trailer_start)
+                .and_then(|s| s.iter().position(|&b| b == 0))
+            else {
+                return Err(ProtocolError::UnexpectedEof);
+            };
+            pos += rel + 1;
+        }
+    }
+    if (flg & 0x02) != 0 {
+        // FHCRC
+        pos = pos.saturating_add(2);
+    }
+    if pos > trailer_start {
+        return Err(ProtocolError::UnexpectedEof);
+    }
+
+    let raw = miniz_oxide::inflate::decompress_to_vec_with_limit(
+        &compressed[pos..trailer_start],
+        limit,
+    )
+    .map_err(|err| match err.status {
+        TINFLStatus::HasMoreOutput => ProtocolError::LimitExceeded {
+            what: "blueprint_body_gzip",
+            count: limit.saturating_add(1),
+            max: limit,
+        },
+        _ => ProtocolError::InvalidData("gzip decode blueprint failed".into()),
+    })?;
+
+    let expected_crc = u32::from_le_bytes([
+        compressed[trailer_start],
+        compressed[trailer_start + 1],
+        compressed[trailer_start + 2],
+        compressed[trailer_start + 3],
+    ]);
+    let expected_len = u32::from_le_bytes([
+        compressed[trailer_start + 4],
+        compressed[trailer_start + 5],
+        compressed[trailer_start + 6],
+        compressed[trailer_start + 7],
+    ]);
+    if crc32_ieee(&raw) != expected_crc || (raw.len() as u32) != expected_len {
+        return Err(ProtocolError::InvalidData(
+            "gzip trailer checksum or length mismatch".into(),
+        ));
+    }
+    Ok(raw)
 }
 
 fn read_i32_len_bytes<'a>(r: &mut BufReader<'a>, what: &str) -> ProtoResult<&'a [u8]> {
@@ -374,18 +478,7 @@ pub fn decode_bp_file(
     let (header, thumbnail) = read_bp_header_and_thumbnail(&mut r, max_nbt_bytes)?;
     let compressed_body = read_i32_len_bytes(&mut r, "blueprint body")?;
     let body_limit = max_nbt_bytes.max(16 * 1024 * 1024);
-    let mut raw_body = Vec::new();
-    GzDecoder::new(compressed_body)
-        .take((body_limit as u64).saturating_add(1))
-        .read_to_end(&mut raw_body)
-        .map_err(|e| ProtocolError::InvalidData(format!("gzip decode blueprint failed: {e}")))?;
-    if raw_body.len() > body_limit {
-        return Err(ProtocolError::LimitExceeded {
-            what: "blueprint_body_gzip",
-            count: raw_body.len(),
-            max: body_limit,
-        });
-    }
+    let raw_body = gzip_decompress_with_limit(compressed_body, body_limit)?;
 
     let mut br = BufReader::new(&raw_body);
     let body_nbt = read_named_compound(&mut br, body_limit)?;
@@ -542,16 +635,22 @@ fn encode_nbt_block_palette(
     };
 
     let mut palette_ids: Vec<u32> = Vec::new();
-    let mut index_map: HashMap<u32, u32> = HashMap::new();
     let mut mapped = Vec::with_capacity(entries.len());
+    let mut last: Option<(u32, u32)> = None;
     for &id in entries {
-        let pal_idx = match index_map.entry(id) {
-            Entry::Occupied(e) => *e.get(),
-            Entry::Vacant(e) => {
-                let idx = palette_ids.len() as u32;
-                palette_ids.push(id);
-                *e.insert(idx)
-            }
+        let pal_idx = if let Some((lv, li)) = last
+            && lv == id
+        {
+            li
+        } else if let Some(pos) = palette_ids.iter().position(|&x| x == id) {
+            let idx = pos as u32;
+            last = Some((id, idx));
+            idx
+        } else {
+            let idx = palette_ids.len() as u32;
+            palette_ids.push(id);
+            last = Some((id, idx));
+            idx
         };
         mapped.push(pal_idx);
     }

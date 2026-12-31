@@ -1,4 +1,3 @@
-use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::sync::{Arc, Mutex};
 
@@ -23,6 +22,7 @@ use crate::plugin::biomes::biome_from_id;
 use crate::plugin::entities::{
     apply_nbt_to_entity, entity_type_key, parse_entity_type, synthesize_entity_nbt,
 };
+use crate::plugin::{log_info, log_warn};
 use crate::plugin::state::{
     MAX_BLUEPRINT_FILE_BYTES, PluginState, build_blueprint_manifest_packets,
     compute_player_restrictions, find_world_by_dimension, player_has_axiom_perm,
@@ -101,7 +101,17 @@ fn is_entity_editable(state: &Arc<Mutex<PluginState>>, et: EntityType) -> bool {
             .is_entity_allowed(entity_type_key(et))
 }
 
-fn active_session_uuids(state: &Arc<Mutex<PluginState>>) -> HashSet<Uuid> {
+#[inline]
+const fn pack_chunk_xz(cx: i32, cz: i32) -> i64 {
+    ((cx as i64) << 32) | ((cz as u32) as i64)
+}
+
+#[inline]
+const fn unpack_chunk_xz(packed: i64) -> (i32, i32) {
+    ((packed >> 32) as i32, packed as i32)
+}
+
+fn active_session_uuids(state: &Arc<Mutex<PluginState>>) -> Vec<Uuid> {
     lock_state(state)
         .sessions
         .iter()
@@ -109,11 +119,43 @@ fn active_session_uuids(state: &Arc<Mutex<PluginState>>) -> HashSet<Uuid> {
         .collect()
 }
 
+/// Tiny sorted `Vec<(u16, bool)>` lookup cache (avoids `HashMap`/`BTreeMap` monomorphisation).
+struct StateBoolCache(Vec<(u16, bool)>);
+
+impl StateBoolCache {
+    const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    /// Time complexity: O(log n) lookup, O(n) on cache miss.
+    fn get_or_insert_with(&mut self, key: u16, f: impl FnOnce() -> bool) -> bool {
+        match self.0.binary_search_by_key(&key, |&(k, _)| k) {
+            Ok(i) => self.0[i].1,
+            Err(i) => {
+                let val = f();
+                self.0.insert(i, (key, val));
+                val
+            }
+        }
+    }
+}
+
+/// Tiny sorted `Vec<i64>` set (avoids `HashSet`/`BTreeSet` monomorphisation).
+fn sorted_i64_insert(set: &mut Vec<i64>, val: i64) -> bool {
+    match set.binary_search(&val) {
+        Ok(_) => false,
+        Err(i) => {
+            set.insert(i, val);
+            true
+        }
+    }
+}
+
 /// Per-packet cache for `disallowed_blocks` so bulk block loops avoid per-block mutex locks and
 /// repeated WIT `block_state_to_info` calls.
 struct DisallowedBlockCache {
     enabled: bool,
-    cache: HashMap<u16, bool>,
+    cache: StateBoolCache,
 }
 
 impl DisallowedBlockCache {
@@ -121,18 +163,18 @@ impl DisallowedBlockCache {
         let enabled = !lock_state(state).config.raw.disallowed_blocks.is_empty();
         Self {
             enabled,
-            cache: HashMap::new(),
+            cache: StateBoolCache::new(),
         }
     }
 
     /// Returns whether `state_id` is blocked by `disallowed_blocks`.
     ///
-    /// Time complexity: O(1) when `disallowed_blocks` is empty or `state_id` is cached.
+    /// Time complexity: O(1) when `disallowed_blocks` is empty, O(log K) on cached lookup.
     fn is_disallowed(&mut self, state: &Arc<Mutex<PluginState>>, state_id: u16) -> bool {
         if !self.enabled {
             return false;
         }
-        *self.cache.entry(state_id).or_insert_with(|| {
+        self.cache.get_or_insert_with(state_id, || {
             let st = lock_state(state);
             block_state_to_info(state_id)
                 .is_some_and(|info| st.config.is_block_disallowed(&info.name))
@@ -179,7 +221,7 @@ async fn handle_tunnel(
     let (active, result) = {
         let mut st = lock_state(state);
         let max_size = st.config.effective_max_tunnel_packet_size() as usize;
-        match st.sessions.get_mut(&player_uuid) {
+        match st.session_mut(&player_uuid) {
             Some(session) if session.active => {
                 (true, session.tunnel.push_fragment(fragment, max_size))
             }
@@ -201,7 +243,10 @@ async fn handle_tunnel(
         }
         Ok(None) => {}
         Err(err) => {
-            tracing::warn!("Axiom tunnel error from {}: {err}", player.get_name());
+            log_warn(&format!(
+                "Axiom tunnel error from {}: {err}",
+                player.get_name()
+            ));
             kick_java(player, &format!("Invalid Axiom tunnel packet: {err}")).await;
         }
     }
@@ -222,8 +267,7 @@ async fn dispatch_channel(
 
     let player_uuid = wit_to_uuid(player.get_id());
     let is_active = lock_state(state)
-        .sessions
-        .get(&player_uuid)
+        .session(&player_uuid)
         .is_some_and(|s| s.active);
     if !is_active {
         return;
@@ -257,10 +301,10 @@ async fn dispatch_channel(
     };
 
     if let Err(err) = result {
-        tracing::warn!(
+        log_warn(&format!(
             "Error handling Axiom packet {channel} from {}: {err}",
             player.get_name()
-        );
+        ));
         if from_tunnel {
             kick_java(
                 player,
@@ -272,10 +316,10 @@ async fn dispatch_channel(
     }
 
     if from_tunnel && let Err(err) = reader.ensure_fully_read() {
-        tracing::warn!(
+        log_warn(&format!(
             "Axiom tunneled packet {channel} from {} had unread bytes: {err}",
             player.get_name()
-        );
+        ));
         kick_java(player, &format!("Unread bytes in Axiom packet ({channel})")).await;
     }
 }
@@ -287,7 +331,7 @@ async fn reject_handshake(
     action: MismatchAction,
     msg: &str,
 ) {
-    if let Some(session) = lock_state(state).sessions.get_mut(&player_uuid) {
+    if let Some(session) = lock_state(state).session_mut(&player_uuid) {
         session.handshake_rejected = true;
     }
     send_payload(player, s2c::GOODBYE, encode_s2c_goodbye(msg)).await;
@@ -317,8 +361,7 @@ async fn handle_hello(state: &Arc<Mutex<PluginState>>, player: &Player, data: &[
     let (expected_handshake, unsupported_action, incompatible_action) = {
         let mut st = lock_state(state);
         let expected = st
-            .sessions
-            .get_mut(&player_uuid)
+            .session_mut(&player_uuid)
             .and_then(|s| s.pending_handshake_id.take());
         (
             expected,
@@ -373,7 +416,7 @@ async fn handle_hello(state: &Arc<Mutex<PluginState>>, player: &Player, data: &[
         let max_pkt = st.config.effective_max_tunnel_packet_size();
         let channels = st.supported_serverbound_channels();
         let enable_payload = encode_s2c_enable(split, max_pkt, &channels);
-        let Some(session) = st.sessions.get_mut(&player_uuid) else {
+        let Some(session) = st.session_mut(&player_uuid) else {
             return;
         };
         session.active = true;
@@ -405,7 +448,7 @@ async fn handle_hello(state: &Arc<Mutex<PluginState>>, player: &Player, data: &[
         max_nbt_bytes,
     ) = activation;
 
-    tracing::info!("Axiom enabled for player {}", player.get_name());
+    log_info(&format!("Axiom enabled for player {}", player.get_name()));
     send_payload(player, s2c::ENABLE, enable_payload).await;
     send_payload(
         player,
@@ -416,7 +459,7 @@ async fn handle_hello(state: &Arc<Mutex<PluginState>>, player: &Player, data: &[
 
     let restrictions = compute_player_restrictions(player, infinite_reach).await;
     send_restrictions(player, &restrictions).await;
-    if let Some(session) = lock_state(state).sessions.get_mut(&player_uuid) {
+    if let Some(session) = lock_state(state).session_mut(&player_uuid) {
         session.last_restrictions = Some(restrictions);
     }
 
@@ -555,7 +598,7 @@ async fn handle_set_no_physical_trigger(
         return Ok(());
     }
     let player_uuid = wit_to_uuid(player.get_id());
-    if let Some(session) = lock_state(state).sessions.get_mut(&player_uuid) {
+    if let Some(session) = lock_state(state).session_mut(&player_uuid) {
         session.no_physical_trigger = pkt.enabled;
     }
     Ok(())
@@ -654,18 +697,27 @@ async fn handle_set_block(
     }
 
     if log_large && pkt.blocks.len() > 64 {
-        tracing::info!(
+        log_info(&format!(
             "Player {} modified {} individual blocks with Axiom",
             player.get_name(),
             pkt.blocks.len()
-        );
+        ));
     }
 
     let min_y = world.get_min_y();
     let max_y = world.get_max_y();
-    let prevent_set: Option<HashSet<BlockPos>> = (pkt.update_neighbors
+    let prevent_set: Option<Vec<i64>> = (pkt.update_neighbors
         && !pkt.prevent_updates_at.is_empty())
-    .then(|| pkt.prevent_updates_at.into_iter().collect());
+    .then(|| {
+        let mut v: Vec<i64> = pkt
+            .prevent_updates_at
+            .into_iter()
+            .map(BlockPos::as_long)
+            .collect();
+        crate::sort_slice(&mut v);
+        v.dedup();
+        v
+    });
     let mut disallowed = DisallowedBlockCache::new(state);
 
     for (pos, state_id_u32) in pkt.blocks {
@@ -679,8 +731,10 @@ async fn handle_set_block(
             continue;
         }
 
-        let do_neighbors =
-            pkt.update_neighbors && !prevent_set.as_ref().is_some_and(|s| s.contains(&pos));
+        let do_neighbors = pkt.update_neighbors
+            && !prevent_set
+                .as_ref()
+                .is_some_and(|s| s.binary_search(&pos.as_long()).is_ok());
         let flags = if do_neighbors {
             flags_neighbor_place()
         } else {
@@ -729,8 +783,7 @@ async fn handle_set_buffer(
         let log_large = st.config.raw.log_large_block_buffer_changes;
         let rate_ok = world_allowed
             && st
-                .sessions
-                .get_mut(&player_uuid)
+                .session_mut(&player_uuid)
                 .is_some_and(|s| s.rate_limiter.try_consume(section_count));
         (
             world_allowed,
@@ -756,11 +809,11 @@ async fn handle_set_buffer(
     match pkt.payload {
         BufferPayload::Blocks(sections) => {
             if log_large && sections.len() > 8 {
-                tracing::info!(
+                log_info(&format!(
                     "Player {} modified {} chunk sections (blocks) with Axiom",
                     player.get_name(),
                     sections.len()
-                );
+                ));
             }
             let mut disallowed = DisallowedBlockCache::new(state);
             for sec in sections {
@@ -928,18 +981,18 @@ async fn handle_set_buffer(
             sections,
         } => {
             if log_large && sections.len() > 8 {
-                tracing::info!(
+                log_info(&format!(
                     "Player {} modified {} chunk sections (biomes) with Axiom",
                     player.get_name(),
                     sections.len()
-                );
+                ));
             }
             let resolved_palette: Vec<Option<pumpkin_plugin_api::host::biomes::Biome>> = palette
                 .iter()
                 .map(|key| biome_id_from_identifier(key).and_then(biome_from_id))
                 .collect();
 
-            let mut touched_chunks: HashSet<(i32, i32)> = HashSet::new();
+            let mut touched_chunks: Vec<i64> = Vec::new();
 
             for sec in sections {
                 let base_x = sec.section_pos.x << 4;
@@ -1008,11 +1061,13 @@ async fn handle_set_buffer(
                     }
                 }
                 if modified {
-                    touched_chunks.insert((sec.section_pos.x, sec.section_pos.z));
+                    touched_chunks.push(pack_chunk_xz(sec.section_pos.x, sec.section_pos.z));
                 }
             }
 
             if !touched_chunks.is_empty() {
+                crate::sort_slice(&mut touched_chunks);
+                touched_chunks.dedup();
                 broadcast_chunk_biomes(world, &touched_chunks);
             }
         }
@@ -1026,14 +1081,15 @@ async fn handle_set_buffer(
 ///
 /// Time complexity: O(c * s * 64) host biome reads plus O(c * s * 4096) palette expansion in
 /// touched chunks `c` and vertical sections `s`.
-fn broadcast_chunk_biomes(world: World, touched_chunks: &HashSet<(i32, i32)>) {
+fn broadcast_chunk_biomes(world: World, touched_chunks: &[i64]) {
     let min_y = world.get_min_y();
     let max_y = world.get_max_y();
     let section_count = ((max_y - min_y) >> 4).max(0) as usize;
     let mut entries: Vec<(i32, i32, Vec<PalettedSection>)> =
         Vec::with_capacity(touched_chunks.len());
 
-    'chunks: for &(cx, cz) in touched_chunks {
+    'chunks: for &packed in touched_chunks {
+        let (cx, cz) = unpack_chunk_xz(packed);
         let Some(chunk) = world.get_chunk(cx, cz) else {
             continue;
         };
@@ -1132,11 +1188,11 @@ async fn handle_request_chunk_data(
     let player_cz = (pz.floor() as i32) >> 4;
 
     let mut out_bes: Vec<(BlockPos, CompressedBlockEntity)> = Vec::new();
-    let mut seen_bes: HashSet<BlockPos> = HashSet::new();
+    let mut seen_bes: Vec<i64> = Vec::new();
 
     if can_req_be {
         for pos in &pkt.block_entities {
-            if pos.y < min_y || pos.y >= max_y || !seen_bes.insert(*pos) {
+            if pos.y < min_y || pos.y >= max_y || !sorted_i64_insert(&mut seen_bes, pos.as_long()) {
                 continue;
             }
             if let Some(be) = read_compressed_be(&world, *pos, max_nbt_bytes) {
@@ -1146,7 +1202,7 @@ async fn handle_request_chunk_data(
     }
 
     let mut out_sections: Vec<(BlockPos, Option<PalettedSection>)> = Vec::new();
-    let mut be_state_cache: HashMap<u16, bool> = HashMap::new();
+    let mut be_state_cache = StateBoolCache::new();
     if can_req_chunk {
         for sec_pos in &pkt.sections {
             let base_x = sec_pos.x << 4;
@@ -1184,13 +1240,13 @@ async fn handle_request_chunk_data(
                         if id != 0 {
                             any_non_air = true;
                             if pkt.send_block_entities_in_chunks && can_req_be {
-                                let is_be = *be_state_cache.entry(id).or_insert_with(|| {
+                                let is_be = be_state_cache.get_or_insert_with(id, || {
                                     block_state_to_info(id).is_some_and(|info| {
                                         block_entity_id_for_block(&info.name).is_some()
                                     })
                                 });
                                 if is_be
-                                    && seen_bes.insert(abs_pos)
+                                    && sorted_i64_insert(&mut seen_bes, abs_pos.as_long())
                                     && let Some(be) =
                                         read_compressed_be(&world, abs_pos, max_nbt_bytes)
                                 {
@@ -1628,7 +1684,7 @@ async fn handle_annotation_update(
             .sessions
             .iter()
             .filter_map(|(id, s)| s.active.then_some(*id))
-            .collect::<HashSet<_>>();
+            .collect::<Vec<_>>();
         (uuids, snapshot)
     };
     if let Some((data_folder, bytes)) = save_snapshot {
@@ -1637,7 +1693,7 @@ async fn handle_annotation_update(
 
     let broadcast = encode_annotation_updates(&actions);
     for p in get_world_players(world) {
-        if active_uuids.contains(&wit_to_uuid(p.get_id())) {
+        if active_uuids.binary_search(&wit_to_uuid(p.get_id())).is_ok() {
             send_payload(&p, s2c::ANNOTATION_UPDATE, broadcast.clone()).await;
         }
     }
@@ -1709,7 +1765,7 @@ async fn handle_upload_blueprint(
     let active_uuids = active_session_uuids(state);
     let manifest_packets = build_blueprint_manifest_packets(&data_folder, max_nbt);
     for p in server.get_all_players() {
-        if active_uuids.contains(&wit_to_uuid(p.get_id()))
+        if active_uuids.binary_search(&wit_to_uuid(p.get_id())).is_ok()
             && player_has_axiom_perm(&p, AxiomPermission::BlueprintManifest).await
         {
             for pkt in &manifest_packets {

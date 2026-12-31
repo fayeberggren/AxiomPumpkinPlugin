@@ -1,23 +1,50 @@
-use std::collections::HashSet;
+use std::fmt;
 
 use regex_lite::Regex;
-use serde::{Deserialize, Serialize};
 
 use crate::protocol::{
     DEFAULT_COLLECTION_READ_LIMIT, DEFAULT_MAX_TUNNEL_PACKET_SIZE, DEFAULT_NBT_ACCOUNTER_LIMIT,
     DEFAULT_TUNNEL_SPLIT_SIZE, LARGE_COLLECTION_READ_LIMIT,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigError(pub String);
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MismatchAction {
     Warn,
     Kick,
     Ignore,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+impl MismatchAction {
+    fn parse(s: &str) -> Result<Self, ConfigError> {
+        match s {
+            "warn" => Ok(Self::Warn),
+            "kick" => Ok(Self::Kick),
+            "ignore" => Ok(Self::Ignore),
+            other => Err(ConfigError(format!("invalid mismatch action: {other}"))),
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Warn => "warn",
+            Self::Kick => "kick",
+            Self::Ignore => "ignore",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct AxiomConfig {
     /// Allowed chunk sections per second in `axiom:set_buffer` (0 uses default 1024).
     pub block_buffer_rate_limit: i32,
@@ -98,9 +125,9 @@ pub struct CompiledConfig {
     invalid_blacklist: bool,
     whitelist_worlds: Vec<Regex>,
     blacklist_worlds: Vec<Regex>,
-    whitelist_entities: HashSet<String>,
-    blacklist_entities: HashSet<String>,
-    disallowed_blocks: HashSet<String>,
+    whitelist_entities: Vec<String>,
+    blacklist_entities: Vec<String>,
+    disallowed_blocks: Vec<String>,
 }
 
 impl CompiledConfig {
@@ -109,7 +136,8 @@ impl CompiledConfig {
     /// Invalid regex entries fail closed: a non-empty `whitelist_world_regex` with no valid
     /// patterns rejects all worlds, and any invalid `blacklist_world_regex` blocks all worlds.
     ///
-    /// Time complexity: O(w + e + b) in world regexes `w`, entity filters `e`, and disallowed blocks `b`.
+    /// Time complexity: O(w + e log e + b log b) in world regexes `w`, entity filters `e`, and
+    /// disallowed blocks `b`.
     pub fn compile(raw: AxiomConfig) -> Self {
         let mut whitelist_worlds = Vec::with_capacity(raw.whitelist_world_regex.len());
         for pattern in &raw.whitelist_world_regex {
@@ -125,8 +153,11 @@ impl CompiledConfig {
                 Err(_) => invalid_blacklist = true,
             }
         }
-        let collect_ids = |ids: &[String]| -> HashSet<String> {
-            ids.iter().map(|s| normalize_namespaced(s)).collect()
+        let collect_ids = |ids: &[String]| -> Vec<String> {
+            let mut out: Vec<String> = ids.iter().map(|s| normalize_namespaced(s)).collect();
+            crate::sort_slice(&mut out);
+            out.dedup();
+            out
         };
 
         let has_whitelist = !raw.whitelist_world_regex.is_empty();
@@ -146,13 +177,19 @@ impl CompiledConfig {
         }
     }
 
-    pub fn from_toml(toml_str: &str) -> Result<Self, basic_toml::Error> {
-        let parsed: AxiomConfig = basic_toml::from_str(toml_str)?;
+    /// Parses a flat `config.toml` document into a [`CompiledConfig`].
+    ///
+    /// Time complexity: O(n) in `toml_str.len()`.
+    pub fn from_toml(toml_str: &str) -> Result<Self, ConfigError> {
+        let parsed = parse_config_toml(toml_str)?;
         Ok(Self::compile(parsed))
     }
 
-    pub fn to_toml_pretty(&self) -> Result<String, basic_toml::Error> {
-        basic_toml::to_string(&self.raw)
+    /// Formats `self.raw` as a clean flat TOML document.
+    ///
+    /// Time complexity: O(k) in total config characters `k`.
+    pub fn to_toml_pretty(&self) -> Result<String, ConfigError> {
+        Ok(format_config_toml(&self.raw))
     }
 
     pub const fn effective_tunnel_split_size(&self) -> i32 {
@@ -213,24 +250,26 @@ impl CompiledConfig {
 
     /// Returns whether `entity_type` (with or without `"minecraft:"`) is allowed.
     ///
-    /// Time complexity: O(1) average hash lookup.
+    /// Time complexity: O(log e) via binary search over sorted filter lists.
     pub fn is_entity_allowed(&self, entity_type: &str) -> bool {
         let norm = normalize_namespaced(entity_type);
-        if !self.whitelist_entities.is_empty() && !self.whitelist_entities.contains(&norm) {
+        if !self.whitelist_entities.is_empty() && self.whitelist_entities.binary_search(&norm).is_err()
+        {
             return false;
         }
-        !self.blacklist_entities.contains(&norm)
+        self.blacklist_entities.binary_search(&norm).is_err()
     }
 
     /// Returns whether `block_name` (with or without `"minecraft:"`) is disallowed.
     ///
-    /// Time complexity: O(1) average hash lookup.
+    /// Time complexity: O(log b) via binary search over sorted disallowed block IDs.
     pub fn is_block_disallowed(&self, block_name: &str) -> bool {
         if self.disallowed_blocks.is_empty() {
             return false;
         }
         self.disallowed_blocks
-            .contains(&normalize_namespaced(block_name))
+            .binary_search(&normalize_namespaced(block_name))
+            .is_ok()
     }
 }
 
@@ -239,6 +278,386 @@ pub fn normalize_namespaced(id: &str) -> String {
     if lower.contains(':') {
         lower
     } else {
-        format!("minecraft:{lower}")
+        let mut out = String::with_capacity("minecraft:".len() + lower.len());
+        out.push_str("minecraft:");
+        out.push_str(&lower);
+        out
     }
+}
+
+// ---------------------------------------------------------------------------
+// Minimal flat TOML parser & writer for AxiomConfig (avoids basic-toml + serde)
+// ---------------------------------------------------------------------------
+
+struct TomlCursor<'a> {
+    src: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> TomlCursor<'a> {
+    const fn new(s: &'a str) -> Self {
+        Self {
+            src: s.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.src.get(self.pos).copied()
+    }
+
+    fn skip_ws_and_comments(&mut self, allow_newlines: bool) {
+        while let Some(b) = self.peek() {
+            match b {
+                b' ' | b'\t' => self.pos += 1,
+                b'\r' | b'\n' if allow_newlines => self.pos += 1,
+                b'#' => {
+                    while let Some(c) = self.peek() {
+                        if c == b'\n' {
+                            break;
+                        }
+                        self.pos += 1;
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+
+    fn expect_line_end(&mut self) -> Result<(), ConfigError> {
+        self.skip_ws_and_comments(false);
+        match self.peek() {
+            None => Ok(()),
+            Some(b'\r' | b'\n') => Ok(()),
+            Some(_) => Err(ConfigError("unexpected trailing tokens on line".into())),
+        }
+    }
+
+    fn read_key(&mut self) -> Result<&'a str, ConfigError> {
+        let start = self.pos;
+        while let Some(b) = self.peek() {
+            if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if self.pos == start {
+            return Err(ConfigError("expected TOML key".into()));
+        }
+        std::str::from_utf8(&self.src[start..self.pos])
+            .map_err(|_| ConfigError("invalid UTF-8 key".into()))
+    }
+
+    fn read_string(&mut self) -> Result<String, ConfigError> {
+        match self.peek() {
+            Some(b'"') => self.read_basic_string(),
+            Some(b'\'') => self.read_literal_string(),
+            _ => Err(ConfigError("expected quoted string".into())),
+        }
+    }
+
+    fn read_literal_string(&mut self) -> Result<String, ConfigError> {
+        self.pos += 1; // opening '\''
+        let start = self.pos;
+        while let Some(b) = self.peek() {
+            if b == b'\'' {
+                let s = std::str::from_utf8(&self.src[start..self.pos])
+                    .map_err(|_| ConfigError("invalid UTF-8 string".into()))?
+                    .to_owned();
+                self.pos += 1;
+                return Ok(s);
+            }
+            if b == b'\n' || b == b'\r' {
+                return Err(ConfigError("unterminated literal string".into()));
+            }
+            self.pos += 1;
+        }
+        Err(ConfigError("unterminated literal string".into()))
+    }
+
+    fn read_basic_string(&mut self) -> Result<String, ConfigError> {
+        self.pos += 1; // opening '"'
+        let mut out = String::new();
+        while let Some(b) = self.peek() {
+            match b {
+                b'"' => {
+                    self.pos += 1;
+                    return Ok(out);
+                }
+                b'\n' | b'\r' => return Err(ConfigError("unterminated basic string".into())),
+                b'\\' => {
+                    self.pos += 1;
+                    let esc = self
+                        .peek()
+                        .ok_or_else(|| ConfigError("unterminated escape".into()))?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000C}'),
+                        b'u' | b'U' => {
+                            let digits = if esc == b'u' { 4 } else { 8 };
+                            let end = self.pos + digits;
+                            if end > self.src.len() {
+                                return Err(ConfigError("truncated unicode escape".into()));
+                            }
+                            let hex = std::str::from_utf8(&self.src[self.pos..end])
+                                .map_err(|_| ConfigError("invalid unicode escape".into()))?;
+                            let cp = u32::from_str_radix(hex, 16)
+                                .map_err(|_| ConfigError("invalid unicode escape".into()))?;
+                            let ch = char::from_u32(cp)
+                                .ok_or_else(|| ConfigError("invalid unicode scalar".into()))?;
+                            out.push(ch);
+                            self.pos = end;
+                        }
+                        _ => return Err(ConfigError("unknown escape sequence".into())),
+                    }
+                }
+                _ => {
+                    let rest = std::str::from_utf8(&self.src[self.pos..])
+                        .map_err(|_| ConfigError("invalid UTF-8 string".into()))?;
+                    let ch = rest.chars().next().unwrap();
+                    out.push(ch);
+                    self.pos += ch.len_utf8();
+                }
+            }
+        }
+        Err(ConfigError("unterminated basic string".into()))
+    }
+
+    fn read_bool(&mut self) -> Result<bool, ConfigError> {
+        let rest = &self.src[self.pos..];
+        if rest.starts_with(b"true") {
+            self.pos += 4;
+            Ok(true)
+        } else if rest.starts_with(b"false") {
+            self.pos += 5;
+            Ok(false)
+        } else {
+            Err(ConfigError("expected boolean".into()))
+        }
+    }
+
+    fn read_i32(&mut self) -> Result<i32, ConfigError> {
+        let start = self.pos;
+        if matches!(self.peek(), Some(b'+' | b'-')) {
+            self.pos += 1;
+        }
+        while let Some(b) = self.peek() {
+            if b.is_ascii_digit() || b == b'_' {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        let raw = std::str::from_utf8(&self.src[start..self.pos])
+            .map_err(|_| ConfigError("invalid integer".into()))?;
+        let clean: String = raw.chars().filter(|&c| c != '_').collect();
+        clean
+            .parse::<i32>()
+            .map_err(|_| ConfigError(format!("invalid integer: {raw}")))
+    }
+
+    fn read_string_array(&mut self) -> Result<Vec<String>, ConfigError> {
+        if self.peek() != Some(b'[') {
+            return Err(ConfigError("expected '['".into()));
+        }
+        self.pos += 1;
+        let mut items = Vec::new();
+        loop {
+            self.skip_ws_and_comments(true);
+            if self.peek() == Some(b']') {
+                self.pos += 1;
+                return Ok(items);
+            }
+            items.push(self.read_string()?);
+            self.skip_ws_and_comments(true);
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(items);
+                }
+                _ => return Err(ConfigError("expected ',' or ']' in array".into())),
+            }
+        }
+    }
+
+    fn skip_unknown_value(&mut self) -> Result<(), ConfigError> {
+        match self.peek() {
+            Some(b'"' | b'\'') => {
+                let _ = self.read_string()?;
+                Ok(())
+            }
+            Some(b'[') => {
+                let mut depth = 0usize;
+                while let Some(b) = self.peek() {
+                    match b {
+                        b'"' | b'\'' => {
+                            let _ = self.read_string()?;
+                        }
+                        b'#' => self.skip_ws_and_comments(false),
+                        b'[' => {
+                            depth += 1;
+                            self.pos += 1;
+                        }
+                        b']' => {
+                            depth -= 1;
+                            self.pos += 1;
+                            if depth == 0 {
+                                return Ok(());
+                            }
+                        }
+                        _ => self.pos += 1,
+                    }
+                }
+                Err(ConfigError("unterminated array in unknown key".into()))
+            }
+            Some(_) => {
+                while let Some(b) = self.peek() {
+                    if matches!(b, b'\r' | b'\n' | b'#') {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                Ok(())
+            }
+            None => Err(ConfigError("missing value".into())),
+        }
+    }
+}
+
+/// Parses flat `key = value` pairs into [`AxiomConfig`].
+///
+/// Time complexity: O(n) in `toml_str.len()`.
+fn parse_config_toml(toml_str: &str) -> Result<AxiomConfig, ConfigError> {
+    let mut cfg = AxiomConfig::default();
+    let mut cur = TomlCursor::new(toml_str.strip_prefix('\u{FEFF}').unwrap_or(toml_str));
+
+    loop {
+        cur.skip_ws_and_comments(true);
+        if cur.peek().is_none() {
+            return Ok(cfg);
+        }
+        let key = cur.read_key()?;
+        cur.skip_ws_and_comments(false);
+        if cur.peek() != Some(b'=') {
+            return Err(ConfigError(format!("expected '=' after key {key}")));
+        }
+        cur.pos += 1;
+        cur.skip_ws_and_comments(false);
+
+        match key {
+            "block_buffer_rate_limit" => cfg.block_buffer_rate_limit = cur.read_i32()?,
+            "infinite_reach_limit" => cfg.infinite_reach_limit = cur.read_i32()?,
+            "max_chunk_load_distance" => cfg.max_chunk_load_distance = cur.read_i32()?,
+            "tunnel_split_size" => cfg.tunnel_split_size = cur.read_i32()?,
+            "maximum_tunnel_packet_size" => cfg.maximum_tunnel_packet_size = cur.read_i32()?,
+            "allow_large_payload_for_all_packets" => {
+                cfg.allow_large_payload_for_all_packets = cur.read_bool()?
+            }
+            "allow_annotations" => cfg.allow_annotations = cur.read_bool()?,
+            "blueprint_sharing" => cfg.blueprint_sharing = cur.read_bool()?,
+            "server_heightmaps" => cfg.server_heightmaps = cur.read_bool()?,
+            "world_properties" => cfg.world_properties = cur.read_bool()?,
+            "relight_buffer_edits" => cfg.relight_buffer_edits = cur.read_bool()?,
+            "log_large_block_buffer_changes" => {
+                cfg.log_large_block_buffer_changes = cur.read_bool()?
+            }
+            "disable_entity_sanitization" => cfg.disable_entity_sanitization = cur.read_bool()?,
+            "unsupported_axiom_version" => {
+                cfg.unsupported_axiom_version = MismatchAction::parse(&cur.read_string()?)?
+            }
+            "incompatible_data_version" => {
+                cfg.incompatible_data_version = MismatchAction::parse(&cur.read_string()?)?
+            }
+            "whitelist_world_regex" => cfg.whitelist_world_regex = cur.read_string_array()?,
+            "blacklist_world_regex" => cfg.blacklist_world_regex = cur.read_string_array()?,
+            "whitelist_entities" => cfg.whitelist_entities = cur.read_string_array()?,
+            "blacklist_entities" => cfg.blacklist_entities = cur.read_string_array()?,
+            "disallowed_blocks" => cfg.disallowed_blocks = cur.read_string_array()?,
+            _ => cur.skip_unknown_value()?,
+        }
+        cur.expect_line_end()?;
+    }
+}
+
+fn push_escaped_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = fmt::write(out, format_args!("\\u{:04X}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn push_str_array(out: &mut String, key: &str, items: &[String]) {
+    out.push_str(key);
+    out.push_str(" = [");
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        push_escaped_str(out, item);
+    }
+    out.push_str("]\n");
+}
+
+fn format_config_toml(cfg: &AxiomConfig) -> String {
+    let mut out = String::with_capacity(640);
+    let _ = fmt::write(
+        &mut out,
+        format_args!(
+            "block_buffer_rate_limit = {}\n\
+             infinite_reach_limit = {}\n\
+             max_chunk_load_distance = {}\n\
+             tunnel_split_size = {}\n\
+             maximum_tunnel_packet_size = {}\n\
+             allow_large_payload_for_all_packets = {}\n\
+             allow_annotations = {}\n\
+             blueprint_sharing = {}\n\
+             server_heightmaps = {}\n\
+             world_properties = {}\n\
+             relight_buffer_edits = {}\n\
+             log_large_block_buffer_changes = {}\n\
+             disable_entity_sanitization = {}\n\
+             unsupported_axiom_version = \"{}\"\n\
+             incompatible_data_version = \"{}\"\n",
+            cfg.block_buffer_rate_limit,
+            cfg.infinite_reach_limit,
+            cfg.max_chunk_load_distance,
+            cfg.tunnel_split_size,
+            cfg.maximum_tunnel_packet_size,
+            cfg.allow_large_payload_for_all_packets,
+            cfg.allow_annotations,
+            cfg.blueprint_sharing,
+            cfg.server_heightmaps,
+            cfg.world_properties,
+            cfg.relight_buffer_edits,
+            cfg.log_large_block_buffer_changes,
+            cfg.disable_entity_sanitization,
+            cfg.unsupported_axiom_version.as_str(),
+            cfg.incompatible_data_version.as_str(),
+        ),
+    );
+    push_str_array(&mut out, "whitelist_world_regex", &cfg.whitelist_world_regex);
+    push_str_array(&mut out, "blacklist_world_regex", &cfg.blacklist_world_regex);
+    push_str_array(&mut out, "whitelist_entities", &cfg.whitelist_entities);
+    push_str_array(&mut out, "blacklist_entities", &cfg.blacklist_entities);
+    push_str_array(&mut out, "disallowed_blocks", &cfg.disallowed_blocks);
+    out
 }

@@ -194,27 +194,20 @@ impl Uuid {
 
 impl fmt::Display for Uuid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let b = self.0;
-        write!(
-            f,
-            "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-            b[0],
-            b[1],
-            b[2],
-            b[3],
-            b[4],
-            b[5],
-            b[6],
-            b[7],
-            b[8],
-            b[9],
-            b[10],
-            b[11],
-            b[12],
-            b[13],
-            b[14],
-            b[15]
-        )
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut buf = [b'-'; 36];
+        let mut out = 0usize;
+        for (i, &byte) in self.0.iter().enumerate() {
+            if matches!(i, 4 | 6 | 8 | 10) {
+                out += 1;
+            }
+            buf[out] = HEX[(byte >> 4) as usize];
+            buf[out + 1] = HEX[(byte & 0x0F) as usize];
+            out += 2;
+        }
+        // SAFETY: `buf` contains only ASCII hex digits and '-'.
+        let s = std::str::from_utf8(&buf).unwrap_or("");
+        f.write_str(s)
     }
 }
 
@@ -261,17 +254,30 @@ impl<'a> BufReader<'a> {
     }
 
     pub fn read_bytes(&mut self, len: usize) -> ProtoResult<&'a [u8]> {
-        if self.remaining() < len {
-            return Err(ProtocolError::UnexpectedEof);
-        }
-        let slice = &self.data[self.pos..self.pos + len];
-        self.pos += len;
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or(ProtocolError::UnexpectedEof)?;
+        let slice = self
+            .data
+            .get(self.pos..end)
+            .ok_or(ProtocolError::UnexpectedEof)?;
+        self.pos = end;
         Ok(slice)
     }
 
+    #[inline]
+    fn read_array<const N: usize>(&mut self) -> ProtoResult<[u8; N]> {
+        let rest = self.data.get(self.pos..).unwrap_or(&[]);
+        let Some((head, _)) = rest.split_first_chunk::<N>() else {
+            return Err(ProtocolError::UnexpectedEof);
+        };
+        self.pos += N;
+        Ok(*head)
+    }
+
     pub fn read_u8(&mut self) -> ProtoResult<u8> {
-        let b = self.read_bytes(1)?;
-        Ok(b[0])
+        Ok(self.read_array::<1>()?[0])
     }
 
     pub fn read_i8(&mut self) -> ProtoResult<i8> {
@@ -283,25 +289,19 @@ impl<'a> BufReader<'a> {
     }
 
     pub fn read_u16(&mut self) -> ProtoResult<u16> {
-        let b = self.read_bytes(2)?;
-        Ok(u16::from_be_bytes([b[0], b[1]]))
+        Ok(u16::from_be_bytes(self.read_array()?))
     }
 
     pub fn read_i16(&mut self) -> ProtoResult<i16> {
-        let b = self.read_bytes(2)?;
-        Ok(i16::from_be_bytes([b[0], b[1]]))
+        Ok(i16::from_be_bytes(self.read_array()?))
     }
 
     pub fn read_i32(&mut self) -> ProtoResult<i32> {
-        let b = self.read_bytes(4)?;
-        Ok(i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+        Ok(i32::from_be_bytes(self.read_array()?))
     }
 
     pub fn read_i64(&mut self) -> ProtoResult<i64> {
-        let b = self.read_bytes(8)?;
-        Ok(i64::from_be_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
+        Ok(i64::from_be_bytes(self.read_array()?))
     }
 
     pub fn read_u64(&mut self) -> ProtoResult<u64> {
@@ -309,8 +309,7 @@ impl<'a> BufReader<'a> {
     }
 
     pub fn read_f32(&mut self) -> ProtoResult<f32> {
-        let b = self.read_bytes(4)?;
-        Ok(f32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+        Ok(f32::from_be_bytes(self.read_array()?))
     }
 
     pub fn read_f32_array<const N: usize>(&mut self) -> ProtoResult<[f32; N]> {
@@ -322,10 +321,7 @@ impl<'a> BufReader<'a> {
     }
 
     pub fn read_f64(&mut self) -> ProtoResult<f64> {
-        let b = self.read_bytes(8)?;
-        Ok(f64::from_be_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
+        Ok(f64::from_be_bytes(self.read_array()?))
     }
 
     /// Reads a Minecraft 32-bit LEB128 VarInt.
@@ -373,10 +369,7 @@ impl<'a> BufReader<'a> {
     }
 
     pub fn read_uuid(&mut self) -> ProtoResult<Uuid> {
-        let b = self.read_bytes(16)?;
-        let mut arr = [0u8; 16];
-        arr.copy_from_slice(b);
-        Ok(Uuid(arr))
+        Ok(Uuid(self.read_array()?))
     }
 
     pub fn read_block_pos(&mut self) -> ProtoResult<BlockPos> {

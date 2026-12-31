@@ -1,7 +1,6 @@
 use std::cell::RefCell;
 use std::io::Read;
 
-use flate2::read::DeflateDecoder;
 use ruzstd::decoding::{BlockDecodingStrategy, Dictionary, FrameDecoder};
 
 use super::{ProtoResult, ProtocolError};
@@ -55,18 +54,16 @@ pub fn decompress_block_entity(
         let decoder = match slot.as_mut() {
             Some(dec) => dec,
             None => {
-                let mut raw_dict = Vec::with_capacity(32 * 1024);
-                DeflateDecoder::new(BLOCK_ENTITIES_DICT_DEFLATE)
-                    .read_to_end(&mut raw_dict)
-                    .map_err(|e| {
-                        ProtocolError::InvalidData(format!("failed to inflate bundled dict: {e}"))
+                let raw_dict = miniz_oxide::inflate::decompress_to_vec(BLOCK_ENTITIES_DICT_DEFLATE)
+                    .map_err(|_| {
+                        ProtocolError::InvalidData("failed to inflate bundled dict".into())
                     })?;
-                let dict = Dictionary::decode_dict(&raw_dict).map_err(|e| {
-                    ProtocolError::InvalidData(format!("failed to decode bundled dict: {e}"))
+                let dict = Dictionary::decode_dict(&raw_dict).map_err(|_| {
+                    ProtocolError::InvalidData("failed to decode bundled dict".into())
                 })?;
                 let mut dec = FrameDecoder::new();
-                dec.add_dict(dict).map_err(|e| {
-                    ProtocolError::InvalidData(format!("failed to register bundled dict: {e}"))
+                dec.add_dict(dict).map_err(|_| {
+                    ProtocolError::InvalidData("failed to register bundled dict".into())
                 })?;
                 slot.insert(dec)
             }
@@ -99,7 +96,7 @@ fn decompress_with_decoder(
     decoder.set_max_window_size((max_size as u64).max(2 * 1024 * 1024));
     decoder
         .reset(&mut source)
-        .map_err(|e| ProtocolError::InvalidData(format!("zstd header error: {e}")))?;
+        .map_err(|_| ProtocolError::InvalidData("zstd header error".into()))?;
 
     let fcs = decoder.content_size();
     if fcs > max_size as u64 {
@@ -121,12 +118,12 @@ fn decompress_with_decoder(
         if !decoder.is_finished() {
             decoder
                 .decode_blocks(&mut source, BlockDecodingStrategy::UptoBytes(16 * 1024))
-                .map_err(|e| ProtocolError::InvalidData(format!("zstd decode error: {e}")))?;
+                .map_err(|_| ProtocolError::InvalidData("zstd decode error".into()))?;
         }
         loop {
             let n = decoder
                 .read(&mut scratch)
-                .map_err(|e| ProtocolError::InvalidData(format!("zstd read error: {e}")))?;
+                .map_err(|_| ProtocolError::InvalidData("zstd read error".into()))?;
             if n == 0 {
                 break;
             }

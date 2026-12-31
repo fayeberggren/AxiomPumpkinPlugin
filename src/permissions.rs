@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 macro_rules! define_permissions {
     ($($variant:ident => $parent:expr, $node:literal;)*) => {
         /// Complete Axiom permission tree matching `Moulberry/AxiomPaperPlugin`.
@@ -11,6 +9,7 @@ macro_rules! define_permissions {
 
         impl AxiomPermission {
             pub const ALL_VARIANTS: &'static [Self] = &[$(Self::$variant),*];
+            pub const COUNT: usize = Self::ALL_VARIANTS.len();
             const PARENTS: &'static [Option<Self>] = &[$($parent),*];
             const NODES: &'static [&'static str] = &[$($node),*];
 
@@ -145,7 +144,11 @@ impl AxiomPermission {
     /// Pumpkin plugin-namespaced permission node (`"axiom-pumpkin-plugin:<node>"`), required by
     /// Pumpkin's `Context::register_permission`.
     pub fn pumpkin_node(self) -> String {
-        format!("axiom-pumpkin-plugin:{}", self.node())
+        let node = self.node();
+        let mut out = String::with_capacity("axiom-pumpkin-plugin:".len() + node.len());
+        out.push_str("axiom-pumpkin-plugin:");
+        out.push_str(node);
+        out
     }
 
     /// Name sent to the Axiom client inside `axiom:restrictions` (`DEFAULT` serialises as `"axiom.*"`).
@@ -172,6 +175,30 @@ impl AxiomPermission {
     }
 }
 
+/// Fixed-size override table indexed by [`AxiomPermission`] (stack-allocated, O(1)).
+#[derive(Debug, Clone, Copy)]
+pub struct PermissionOverrides([Option<bool>; AxiomPermission::COUNT]);
+
+impl Default for PermissionOverrides {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PermissionOverrides {
+    pub const fn new() -> Self {
+        Self([None; AxiomPermission::COUNT])
+    }
+
+    pub fn insert(&mut self, perm: AxiomPermission, val: bool) {
+        self.0[perm as usize] = Some(val);
+    }
+
+    pub const fn get(&self, perm: AxiomPermission) -> Option<bool> {
+        self.0[perm as usize]
+    }
+}
+
 /// Evaluates whether a player has `perm` given explicit permission-node overrides and OP status.
 ///
 /// Walks from `perm` up through its parent chain, falling back to `axiom.all` and then OP status
@@ -180,17 +207,17 @@ impl AxiomPermission {
 /// Time complexity: O(d) in permission tree depth `d <= 4`.
 pub fn evaluate_permission(
     perm: AxiomPermission,
-    explicit: &HashMap<AxiomPermission, bool>,
+    explicit: &PermissionOverrides,
     is_op: bool,
 ) -> bool {
     let mut cur = Some(perm);
     while let Some(p) = cur {
-        if let Some(&val) = explicit.get(&p) {
+        if let Some(val) = explicit.get(p) {
             return val;
         }
         cur = p.parent();
     }
-    if let Some(&all) = explicit.get(&AxiomPermission::All) {
+    if let Some(all) = explicit.get(AxiomPermission::All) {
         return all;
     }
     is_op
@@ -211,7 +238,7 @@ pub struct RestrictionSnapshot {
 ///
 /// Time complexity: O(P) in the number of Axiom permissions `P` (96).
 pub fn build_restriction_snapshot(
-    explicit: &HashMap<AxiomPermission, bool>,
+    explicit: &PermissionOverrides,
     is_op: bool,
     infinite_reach_limit: i32,
 ) -> RestrictionSnapshot {

@@ -1,8 +1,5 @@
-use std::io::Write;
 use std::path::Path;
 use std::{env, fs};
-
-use flate2::{Compression, write::DeflateEncoder};
 
 fn main() {
     let dict_path = Path::new("assets/block_entities_v1.dict");
@@ -14,10 +11,7 @@ fn main() {
         "block_entities_v1.dict must contain a 4-byte Zstd dictionary ID at bytes 4..8"
     );
     let dict_id = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
-
-    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::best());
-    encoder.write_all(&raw).expect("deflate dictionary");
-    let deflated = encoder.finish().expect("finish deflate dictionary");
+    let deflated = miniz_oxide::deflate::compress_to_vec(&raw, 10);
 
     let out_dir = std::path::PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
     fs::write(out_dir.join("block_entities_v1.dict.deflate"), deflated)
