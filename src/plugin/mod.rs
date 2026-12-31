@@ -286,7 +286,7 @@ impl wit::Guest for AxiomComponent {
 
         let debug_cmd = Command::new(
             &["axiomdebug".to_owned(), "axiompumpkindebug".to_owned()],
-            "Shows Axiom Pumpkin Plugin status and configuration.",
+            "Shows AxiomPumpkinPlugin status and configuration.",
         )
         .execute_with_handler_id(CMD_AXIOMDEBUG);
         context
@@ -302,7 +302,7 @@ impl wit::Guest for AxiomComponent {
         }
 
         log_info(&format!(
-            "Axiom Pumpkin Plugin v{} loaded (Axiom API v{API_VERSION}, MC protocol {PROTOCOL_VERSION}, accepts 778-779)",
+            "AxiomPumpkinPlugin v{} loaded (Axiom API v{API_VERSION}, MC protocol {PROTOCOL_VERSION}, accepts 778-779)",
             env!("CARGO_PKG_VERSION")
         ));
         Ok(())
@@ -316,7 +316,7 @@ impl wit::Guest for AxiomComponent {
         for id in ids {
             host_scheduler::cancel_task(id);
         }
-        log_info("Axiom Pumpkin Plugin unloaded");
+        log_info("AxiomPumpkinPlugin unloaded");
         Ok(())
     }
 
@@ -385,7 +385,7 @@ impl wit::Guest for AxiomComponent {
             let active_count = st.sessions.iter().filter(|(_, s)| s.active).count();
             let total_sessions = st.sessions.len();
             format!(
-                "Axiom Pumpkin Plugin v{} | API v{API_VERSION} | MC protocol {PROTOCOL_VERSION} (accepts 778-779) | active players: {active_count}/{total_sessions} | rate limit: {} sections/s | annotations: {} | blueprints: {} | world properties: {} | relight buffer edits: {}",
+                "AxiomPumpkinPlugin v{} | API v{API_VERSION} | MC protocol {PROTOCOL_VERSION} (accepts 778-779) | active players: {active_count}/{total_sessions} | rate limit: {} sections/s | annotations: {} | blueprints: {} | world properties: {} | relight buffer edits: {}",
                 env!("CARGO_PKG_VERSION"),
                 st.config.effective_rate_limit(),
                 st.config.raw.allow_annotations,

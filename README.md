@@ -1,4 +1,4 @@
-# Axiom Pumpkin Plugin
+# AxiomPumpkinPlugin
 
 Server-side [Axiom](https://axiom.moulberry.com/) plugin for [PumpkinMC](https://github.com/Pumpkin-MC/Pumpkin) (`0.3.1+26.4.1-26.70`, Minecraft `26.4`–`26.4.1`, Axiom API `v10`).
 
