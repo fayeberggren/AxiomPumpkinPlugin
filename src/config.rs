@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use regex::Regex;
+use regex_lite::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::{
@@ -49,7 +49,7 @@ pub struct AxiomConfig {
     pub disable_entity_sanitization: bool,
     /// Action when client Axiom API version != 10.
     pub unsupported_axiom_version: MismatchAction,
-    /// Action when client MC protocol version != 778.
+    /// Action when client MC protocol version is not supported (778-779).
     pub incompatible_data_version: MismatchAction,
     /// Optional regex list of worlds where Axiom edits are permitted (empty = all worlds).
     pub whitelist_world_regex: Vec<String>,
@@ -106,31 +106,21 @@ impl CompiledConfig {
     ///
     /// Time complexity: O(w + e + b) in world regexes `w`, entity filters `e`, and disallowed blocks `b`.
     pub fn compile(raw: AxiomConfig) -> Self {
-        let whitelist_worlds = raw
-            .whitelist_world_regex
-            .iter()
-            .filter_map(|p| Regex::new(p).ok())
-            .collect();
-        let blacklist_worlds = raw
-            .blacklist_world_regex
-            .iter()
-            .filter_map(|p| Regex::new(p).ok())
-            .collect();
-        let whitelist_entities = raw
-            .whitelist_entities
-            .iter()
-            .map(|s| normalize_namespaced(s))
-            .collect();
-        let blacklist_entities = raw
-            .blacklist_entities
-            .iter()
-            .map(|s| normalize_namespaced(s))
-            .collect();
-        let disallowed_blocks = raw
-            .disallowed_blocks
-            .iter()
-            .map(|s| normalize_namespaced(s))
-            .collect();
+        let compile_regexes = |patterns: &[String]| -> Vec<Regex> {
+            patterns
+                .iter()
+                .filter_map(|p| Regex::new(p).ok())
+                .collect()
+        };
+        let collect_ids = |ids: &[String]| -> HashSet<String> {
+            ids.iter().map(|s| normalize_namespaced(s)).collect()
+        };
+
+        let whitelist_worlds = compile_regexes(&raw.whitelist_world_regex);
+        let blacklist_worlds = compile_regexes(&raw.blacklist_world_regex);
+        let whitelist_entities = collect_ids(&raw.whitelist_entities);
+        let blacklist_entities = collect_ids(&raw.blacklist_entities);
+        let disallowed_blocks = collect_ids(&raw.disallowed_blocks);
 
         Self {
             raw,
@@ -142,13 +132,13 @@ impl CompiledConfig {
         }
     }
 
-    pub fn from_toml(toml_str: &str) -> Result<Self, toml::de::Error> {
-        let parsed: AxiomConfig = toml::from_str(toml_str)?;
+    pub fn from_toml(toml_str: &str) -> Result<Self, basic_toml::Error> {
+        let parsed: AxiomConfig = basic_toml::from_str(toml_str)?;
         Ok(Self::compile(parsed))
     }
 
-    pub fn to_toml_pretty(&self) -> Result<String, toml::ser::Error> {
-        toml::to_string_pretty(&self.raw)
+    pub fn to_toml_pretty(&self) -> Result<String, basic_toml::Error> {
+        basic_toml::to_string(&self.raw)
     }
 
     pub const fn collection_read_limit(&self) -> usize {
