@@ -102,18 +102,34 @@ pub enum ProtocolError {
     InvalidData(&'static str),
 }
 
+impl ProtocolError {
+    /// Appends a human-readable description to `out` without pulling in `core::fmt`.
+    pub fn write_message(&self, out: &mut String) {
+        match *self {
+            Self::UnexpectedEof => out.push_str("unexpected end of buffer"),
+            Self::VarIntTooLong => out.push_str("varint exceeded 5 bytes"),
+            Self::InvalidUtf8 => out.push_str("invalid UTF-8 string"),
+            Self::LimitExceeded { what, count, max } => {
+                out.push_str(what);
+                out.push_str(" size ");
+                crate::push_u64(out, count as u64);
+                out.push_str(" exceeds limit ");
+                crate::push_u64(out, max as u64);
+            }
+            Self::TrailingBytes(n) => {
+                crate::push_u64(out, n as u64);
+                out.push_str(" unread trailing bytes in packet");
+            }
+            Self::InvalidData(msg) => out.push_str(msg),
+        }
+    }
+}
+
 impl fmt::Display for ProtocolError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UnexpectedEof => f.write_str("unexpected end of buffer"),
-            Self::VarIntTooLong => f.write_str("varint exceeded 5 bytes"),
-            Self::InvalidUtf8 => f.write_str("invalid UTF-8 string"),
-            Self::LimitExceeded { what, count, max } => {
-                write!(f, "{what} size {count} exceeds limit {max}")
-            }
-            Self::TrailingBytes(n) => write!(f, "{n} unread trailing bytes in packet"),
-            Self::InvalidData(msg) => f.write_str(msg),
-        }
+        let mut s = String::new();
+        self.write_message(&mut s);
+        f.write_str(&s)
     }
 }
 
@@ -266,7 +282,6 @@ impl<'a> BufReader<'a> {
         Ok(slice)
     }
 
-    #[inline]
     fn read_array<const N: usize>(&mut self) -> ProtoResult<[u8; N]> {
         let rest = self.data.get(self.pos..).unwrap_or(&[]);
         let Some((head, _)) = rest.split_first_chunk::<N>() else {

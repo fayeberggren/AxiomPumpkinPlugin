@@ -25,14 +25,15 @@ use crate::plugin::entities::{
 use crate::plugin::{log_info, log_warn};
 use crate::plugin::state::{
     MAX_BLUEPRINT_FILE_BYTES, PluginState, build_blueprint_manifest_packets,
-    compute_player_restrictions, find_world_by_dimension, player_has_axiom_perm,
+    compute_player_restrictions, find_world_by_dimension, player_has_axiom_perm, read_file_bytes,
     resolve_block_state_any, save_world_annotations_bytes, send_blueprint_manifest, send_payload,
     send_restrictions, send_server_heightmaps, send_world_properties, uuid_to_wit, wit_to_uuid,
+    write_file_bytes,
 };
 use crate::protocol::{
     API_VERSION, BlockPos, BufReader, BufWriter, MAX_S2C_CHUNK_RESPONSE_BYTES,
-    MAX_S2C_ENTITY_RESPONSE_BYTES, PACKET_ID_BLOCK_CHANGED_ACK, PACKET_ID_CHUNKS_BIOMES, Uuid, c2s,
-    is_supported_protocol_version,
+    MAX_S2C_ENTITY_RESPONSE_BYTES, PACKET_ID_BLOCK_CHANGED_ACK, PACKET_ID_CHUNKS_BIOMES,
+    ProtocolError, Uuid, c2s, is_supported_protocol_version,
     nbt::{
         NbtCompound, NbtTag, read_unnamed_compound, sanitize_entity_nbt, write_unnamed_compound,
     },
@@ -204,6 +205,33 @@ async fn kick_java(player: &Player, reason: &str) {
     }
 }
 
+enum HandlerError {
+    Proto(ProtocolError),
+    Owned(String),
+}
+
+impl From<ProtocolError> for HandlerError {
+    fn from(err: ProtocolError) -> Self {
+        Self::Proto(err)
+    }
+}
+
+impl HandlerError {
+    fn write_to(&self, out: &mut String) {
+        match self {
+            Self::Proto(err) => err.write_message(out),
+            Self::Owned(msg) => out.push_str(msg),
+        }
+    }
+}
+
+fn log_large_edit(player_name: &str, count: usize, kind: &str) {
+    let mut msg = crate::concat_strs(&["Player ", player_name, " modified "]);
+    crate::push_u64(&mut msg, count as u64);
+    msg.push_str(kind);
+    log_info(&msg);
+}
+
 /// Top-level dispatcher for incoming `axiom:*` Play custom payload messages.
 pub async fn handle_custom_payload(
     state: &Arc<Mutex<PluginState>>,
@@ -215,52 +243,50 @@ pub async fn handle_custom_payload(
     if !channel.starts_with("axiom:") {
         return;
     }
-    if channel == c2s::TUNNEL {
-        handle_tunnel(state, server, player, data).await;
-        return;
-    }
-    dispatch_channel(state, server, player, channel, data, false).await;
-}
-
-async fn handle_tunnel(
-    state: &Arc<Mutex<PluginState>>,
-    server: &Server,
-    player: &Player,
-    fragment: &[u8],
-) {
-    let player_uuid = wit_to_uuid(player.get_id());
-    let (active, result) = {
-        let mut st = lock_state(state);
-        let max_size = st.config.effective_max_tunnel_packet_size() as usize;
-        match st.session_mut(&player_uuid) {
-            Some(session) if session.active => {
-                (true, session.tunnel.push_fragment(fragment, max_size))
+    let tunneled = if channel == c2s::TUNNEL {
+        let player_uuid = wit_to_uuid(player.get_id());
+        let (active, result) = {
+            let mut st = lock_state(state);
+            let max_size = st.config.effective_max_tunnel_packet_size() as usize;
+            match st.session_mut(&player_uuid) {
+                Some(session) if session.active => {
+                    (true, session.tunnel.push_fragment(data, max_size))
+                }
+                _ => (false, Ok(None)),
             }
-            _ => (false, Ok(None)),
+        };
+        if !active {
+            return;
         }
-    };
-
-    if !active {
-        return;
-    }
-
-    match result {
-        Ok(Some(inner)) => {
-            if inner.channel == c2s::TUNNEL || inner.channel == c2s::HELLO {
-                kick_java(player, "Invalid nested Axiom tunnel packet").await;
+        match result {
+            Ok(Some(inner)) => {
+                if inner.channel == c2s::TUNNEL || inner.channel == c2s::HELLO {
+                    kick_java(player, "Invalid nested Axiom tunnel packet").await;
+                    return;
+                }
+                Some(inner)
+            }
+            Ok(None) => return,
+            Err(err) => {
+                let mut warn_msg =
+                    crate::concat_strs(&["Axiom tunnel error from ", &player.get_name(), ": "]);
+                err.write_message(&mut warn_msg);
+                log_warn(&warn_msg);
+                let mut kick_msg = String::from("Invalid Axiom tunnel packet: ");
+                err.write_message(&mut kick_msg);
+                kick_java(player, &kick_msg).await;
                 return;
             }
-            dispatch_channel(state, server, player, &inner.channel, &inner.payload, true).await;
         }
-        Ok(None) => {}
-        Err(err) => {
-            log_warn(&format!(
-                "Axiom tunnel error from {}: {err}",
-                player.get_name()
-            ));
-            kick_java(player, &format!("Invalid Axiom tunnel packet: {err}")).await;
-        }
-    }
+    } else {
+        None
+    };
+
+    let (ch, payload, from_tunnel) = match &tunneled {
+        Some(inner) => (inner.channel.as_str(), inner.payload.as_slice(), true),
+        None => (channel, data, false),
+    };
+    dispatch_channel(state, server, player, ch, payload, from_tunnel).await;
 }
 
 async fn dispatch_channel(
@@ -312,26 +338,35 @@ async fn dispatch_channel(
     };
 
     if let Err(err) = result {
-        log_warn(&format!(
-            "Error handling Axiom packet {channel} from {}: {err}",
-            player.get_name()
-        ));
+        let mut warn_msg = crate::concat_strs(&[
+            "Error handling Axiom packet ",
+            channel,
+            " from ",
+            &player.get_name(),
+            ": ",
+        ]);
+        err.write_to(&mut warn_msg);
+        log_warn(&warn_msg);
         if from_tunnel {
-            kick_java(
-                player,
-                &format!("Malformed Axiom packet ({channel}): {err}"),
-            )
-            .await;
+            let mut kick_msg = crate::concat_strs(&["Malformed Axiom packet (", channel, "): "]);
+            err.write_to(&mut kick_msg);
+            kick_java(player, &kick_msg).await;
         }
         return;
     }
 
     if from_tunnel && let Err(err) = reader.ensure_fully_read() {
-        log_warn(&format!(
-            "Axiom tunneled packet {channel} from {} had unread bytes: {err}",
-            player.get_name()
-        ));
-        kick_java(player, &format!("Unread bytes in Axiom packet ({channel})")).await;
+        let mut warn_msg = crate::concat_strs(&[
+            "Axiom tunneled packet ",
+            channel,
+            " from ",
+            &player.get_name(),
+            " had unread bytes: ",
+        ]);
+        err.write_message(&mut warn_msg);
+        log_warn(&warn_msg);
+        let kick_msg = crate::concat_strs(&["Unread bytes in Axiom packet (", channel, ")"]);
+        kick_java(player, &kick_msg).await;
     }
 }
 
@@ -382,10 +417,10 @@ async fn handle_hello(state: &Arc<Mutex<PluginState>>, player: &Player, data: &[
     };
 
     if hello.api_version != API_VERSION {
-        let msg = format!(
-            "Unsupported Axiom API version: client sent {}, server requires {API_VERSION}",
-            hello.api_version
-        );
+        let mut msg = String::from("Unsupported Axiom API version: client sent ");
+        crate::push_i64(&mut msg, i64::from(hello.api_version));
+        msg.push_str(", server requires ");
+        crate::push_i64(&mut msg, i64::from(API_VERSION));
         reject_handshake(state, player, player_uuid, unsupported_action, &msg).await;
         return;
     }
@@ -411,10 +446,9 @@ async fn handle_hello(state: &Arc<Mutex<PluginState>>, player: &Player, data: &[
     }
 
     if !is_supported_protocol_version(hello.protocol_version) {
-        let msg = format!(
-            "Incompatible Minecraft protocol version: client {}, server supports 778-779 (MC 26.4-26.4.1)",
-            hello.protocol_version
-        );
+        let mut msg = String::from("Incompatible Minecraft protocol version: client ");
+        crate::push_i64(&mut msg, i64::from(hello.protocol_version));
+        msg.push_str(", server supports 778-779 (MC 26.4-26.4.1)");
         reject_handshake(state, player, player_uuid, incompatible_action, &msg).await;
         return;
     }
@@ -459,7 +493,10 @@ async fn handle_hello(state: &Arc<Mutex<PluginState>>, player: &Player, data: &[
         max_nbt_bytes,
     ) = activation;
 
-    log_info(&format!("Axiom enabled for player {}", player.get_name()));
+    log_info(&crate::concat_strs(&[
+        "Axiom enabled for player ",
+        &player.get_name(),
+    ]));
     send_payload(player, s2c::ENABLE, enable_payload).await;
     send_payload(
         player,
@@ -505,8 +542,11 @@ async fn handle_hello(state: &Arc<Mutex<PluginState>>, player: &Player, data: &[
     .await;
 }
 
-async fn handle_set_gamemode(player: &Player, reader: &mut BufReader<'_>) -> Result<(), String> {
-    let pkt = C2sSetGamemode::read(reader).map_err(|e| e.to_string())?;
+async fn handle_set_gamemode(
+    player: &Player,
+    reader: &mut BufReader<'_>,
+) -> Result<(), HandlerError> {
+    let pkt = C2sSetGamemode::read(reader)?;
     let (mode, perm) = match pkt.gamemode_id {
         0 => (GameMode::Survival, AxiomPermission::PlayerGamemodeSurvival),
         1 => (GameMode::Creative, AxiomPermission::PlayerGamemodeCreative),
@@ -518,7 +558,11 @@ async fn handle_set_gamemode(player: &Player, reader: &mut BufReader<'_>) -> Res
             GameMode::Spectator,
             AxiomPermission::PlayerGamemodeSpectator,
         ),
-        other => return Err(format!("invalid gamemode id: {other}")),
+        other => {
+            let mut msg = String::from("invalid gamemode id: ");
+            crate::push_i64(&mut msg, i64::from(other));
+            return Err(HandlerError::Owned(msg));
+        }
     };
     if !player_has_axiom_perm(player, perm).await {
         return Ok(());
@@ -527,8 +571,11 @@ async fn handle_set_gamemode(player: &Player, reader: &mut BufReader<'_>) -> Res
     Ok(())
 }
 
-async fn handle_set_fly_speed(player: &Player, reader: &mut BufReader<'_>) -> Result<(), String> {
-    let pkt = C2sSetFlySpeed::read(reader).map_err(|e| e.to_string())?;
+async fn handle_set_fly_speed(
+    player: &Player,
+    reader: &mut BufReader<'_>,
+) -> Result<(), HandlerError> {
+    let pkt = C2sSetFlySpeed::read(reader)?;
     if !player_has_axiom_perm(player, AxiomPermission::PlayerSpeed).await {
         return Ok(());
     }
@@ -544,8 +591,8 @@ async fn handle_teleport(
     server: &Server,
     player: &Player,
     reader: &mut BufReader<'_>,
-) -> Result<(), String> {
-    let pkt = C2sTeleport::read(reader).map_err(|e| e.to_string())?;
+) -> Result<(), HandlerError> {
+    let pkt = C2sTeleport::read(reader)?;
     if !player_has_axiom_perm(player, AxiomPermission::PlayerTeleport).await
         || !is_pose_finite(pkt.x, pkt.y, pkt.z, pkt.yaw, pkt.pitch)
     {
@@ -582,8 +629,8 @@ async fn handle_set_world_time(
     server: &Server,
     player: &Player,
     reader: &mut BufReader<'_>,
-) -> Result<(), String> {
-    let pkt = C2sSetWorldTime::read(reader).map_err(|e| e.to_string())?;
+) -> Result<(), HandlerError> {
+    let pkt = C2sSetWorldTime::read(reader)?;
     if !player_has_axiom_perm(player, AxiomPermission::WorldTime).await {
         return Ok(());
     }
@@ -604,8 +651,8 @@ async fn handle_set_no_physical_trigger(
     state: &Arc<Mutex<PluginState>>,
     player: &Player,
     reader: &mut BufReader<'_>,
-) -> Result<(), String> {
-    let pkt = C2sSetNoPhysicalTrigger::read(reader).map_err(|e| e.to_string())?;
+) -> Result<(), HandlerError> {
+    let pkt = C2sSetNoPhysicalTrigger::read(reader)?;
     if !player_has_axiom_perm(player, AxiomPermission::PlayerSetNoPhysicalTrigger).await {
         return Ok(());
     }
@@ -620,8 +667,8 @@ async fn handle_set_world_property(
     state: &Arc<Mutex<PluginState>>,
     player: &Player,
     reader: &mut BufReader<'_>,
-) -> Result<(), String> {
-    let pkt = C2sSetWorldProperty::read(reader).map_err(|e| e.to_string())?;
+) -> Result<(), HandlerError> {
+    let pkt = C2sSetWorldProperty::read(reader)?;
     let has_perm = player_has_axiom_perm(player, AxiomPermission::WorldProperty).await;
 
     let world = player.get_world();
@@ -678,9 +725,9 @@ async fn handle_set_block(
     state: &Arc<Mutex<PluginState>>,
     player: &Player,
     reader: &mut BufReader<'_>,
-) -> Result<(), String> {
+) -> Result<(), HandlerError> {
     let collection_limit = lock_state(state).config.collection_read_limit();
-    let pkt = C2sSetBlock::read(reader, collection_limit).map_err(|e| e.to_string())?;
+    let pkt = C2sSetBlock::read(reader, collection_limit)?;
 
     if !player_has_axiom_perm(player, AxiomPermission::BuildPlace).await {
         return Ok(());
@@ -709,11 +756,11 @@ async fn handle_set_block(
     }
 
     if log_large && pkt.blocks.len() > 64 {
-        log_info(&format!(
-            "Player {} modified {} individual blocks with Axiom",
-            player.get_name(),
-            pkt.blocks.len()
-        ));
+        log_large_edit(
+            &player.get_name(),
+            pkt.blocks.len(),
+            " individual blocks with Axiom",
+        );
     }
 
     let min_y = world.get_min_y();
@@ -763,13 +810,12 @@ async fn handle_set_buffer(
     server: &Server,
     player: &Player,
     reader: &mut BufReader<'_>,
-) -> Result<(), String> {
+) -> Result<(), HandlerError> {
     let (max_block_state_id, max_nbt_bytes) = {
         let st = lock_state(state);
         (st.max_block_state_id, st.config.nbt_accounter_limit())
     };
-    let pkt = C2sSetBuffer::read(reader, max_block_state_id, max_nbt_bytes.max(1024 * 1024))
-        .map_err(|e| e.to_string())?;
+    let pkt = C2sSetBuffer::read(reader, max_block_state_id, max_nbt_bytes.max(1024 * 1024))?;
 
     if !player_has_axiom_perm(player, AxiomPermission::BuildSection).await {
         return Ok(());
@@ -820,11 +866,11 @@ async fn handle_set_buffer(
     match pkt.payload {
         BufferPayload::Blocks(sections) => {
             if log_large && sections.len() > 8 {
-                log_info(&format!(
-                    "Player {} modified {} chunk sections (blocks) with Axiom",
-                    player.get_name(),
-                    sections.len()
-                ));
+                log_large_edit(
+                    &player.get_name(),
+                    sections.len(),
+                    " chunk sections (blocks) with Axiom",
+                );
             }
             let mut disallowed = DisallowedBlockCache::new(state);
             let mut be_id_cache = StateBeIdCache::new();
@@ -1028,11 +1074,11 @@ async fn handle_set_buffer(
             sections,
         } => {
             if log_large && sections.len() > 8 {
-                log_info(&format!(
-                    "Player {} modified {} chunk sections (biomes) with Axiom",
-                    player.get_name(),
-                    sections.len()
-                ));
+                log_large_edit(
+                    &player.get_name(),
+                    sections.len(),
+                    " chunk sections (biomes) with Axiom",
+                );
             }
             let resolved_palette: Vec<Option<pumpkin_plugin_api::host::biomes::Biome>> = palette
                 .iter()
@@ -1204,7 +1250,7 @@ async fn handle_request_chunk_data(
     server: &Server,
     player: &Player,
     reader: &mut BufReader<'_>,
-) -> Result<(), String> {
+) -> Result<(), HandlerError> {
     let (collection_limit, max_block_state_id, max_nbt_bytes, max_load_dist) = {
         let st = lock_state(state);
         (
@@ -1214,7 +1260,7 @@ async fn handle_request_chunk_data(
             st.config.raw.max_chunk_load_distance,
         )
     };
-    let pkt = C2sRequestChunkData::read(reader, collection_limit).map_err(|e| e.to_string())?;
+    let pkt = C2sRequestChunkData::read(reader, collection_limit)?;
 
     let can_req_chunk = player_has_axiom_perm(player, AxiomPermission::ChunkRequest).await;
     let can_req_be = player_has_axiom_perm(player, AxiomPermission::ChunkRequestBlockEntity).await;
@@ -1393,9 +1439,9 @@ async fn handle_tick_blocks(
     server: &Server,
     player: &Player,
     reader: &mut BufReader<'_>,
-) -> Result<(), String> {
+) -> Result<(), HandlerError> {
     let collection_limit = lock_state(state).config.collection_read_limit();
-    let pkt = C2sTickBlocks::read(reader, collection_limit).map_err(|e| e.to_string())?;
+    let pkt = C2sTickBlocks::read(reader, collection_limit)?;
     if !player_has_axiom_perm(player, AxiomPermission::BuildDangerousTick).await {
         return Ok(());
     }
@@ -1487,9 +1533,9 @@ async fn handle_request_entity_data(
     state: &Arc<Mutex<PluginState>>,
     player: &Player,
     reader: &mut BufReader<'_>,
-) -> Result<(), String> {
+) -> Result<(), HandlerError> {
     let collection_limit = lock_state(state).config.collection_read_limit();
-    let pkt = C2sRequestEntityData::read(reader, collection_limit).map_err(|e| e.to_string())?;
+    let pkt = C2sRequestEntityData::read(reader, collection_limit)?;
 
     let mut results = Vec::new();
     if player_has_axiom_perm(player, AxiomPermission::EntityRequestData).await {
@@ -1518,7 +1564,7 @@ async fn handle_spawn_entity(
     state: &Arc<Mutex<PluginState>>,
     player: &Player,
     reader: &mut BufReader<'_>,
-) -> Result<(), String> {
+) -> Result<(), HandlerError> {
     let (collection_limit, max_nbt_bytes, disable_sanitization) = {
         let st = lock_state(state);
         (
@@ -1527,8 +1573,7 @@ async fn handle_spawn_entity(
             st.config.raw.disable_entity_sanitization,
         )
     };
-    let pkt =
-        C2sSpawnEntity::read(reader, collection_limit, max_nbt_bytes).map_err(|e| e.to_string())?;
+    let pkt = C2sSpawnEntity::read(reader, collection_limit, max_nbt_bytes)?;
     if !player_has_axiom_perm(player, AxiomPermission::EntitySpawn).await {
         return Ok(());
     }
@@ -1592,7 +1637,7 @@ async fn handle_manipulate_entity(
     state: &Arc<Mutex<PluginState>>,
     player: &Player,
     reader: &mut BufReader<'_>,
-) -> Result<(), String> {
+) -> Result<(), HandlerError> {
     let (collection_limit, max_nbt_bytes, disable_sanitization) = {
         let st = lock_state(state);
         (
@@ -1601,8 +1646,7 @@ async fn handle_manipulate_entity(
             st.config.raw.disable_entity_sanitization,
         )
     };
-    let pkt = C2sManipulateEntity::read(reader, collection_limit, max_nbt_bytes)
-        .map_err(|e| e.to_string())?;
+    let pkt = C2sManipulateEntity::read(reader, collection_limit, max_nbt_bytes)?;
     if !player_has_axiom_perm(player, AxiomPermission::EntityManipulate).await {
         return Ok(());
     }
@@ -1702,9 +1746,9 @@ async fn handle_delete_entity(
     state: &Arc<Mutex<PluginState>>,
     player: &Player,
     reader: &mut BufReader<'_>,
-) -> Result<(), String> {
+) -> Result<(), HandlerError> {
     let collection_limit = lock_state(state).config.collection_read_limit();
-    let pkt = C2sDeleteEntity::read(reader, collection_limit).map_err(|e| e.to_string())?;
+    let pkt = C2sDeleteEntity::read(reader, collection_limit)?;
     if !player_has_axiom_perm(player, AxiomPermission::EntityDelete).await {
         return Ok(());
     }
@@ -1727,8 +1771,8 @@ async fn handle_delete_entity(
 async fn handle_marker_nbt_request(
     player: &Player,
     reader: &mut BufReader<'_>,
-) -> Result<(), String> {
-    let pkt = C2sMarkerNbtRequest::read(reader).map_err(|e| e.to_string())?;
+) -> Result<(), HandlerError> {
+    let pkt = C2sMarkerNbtRequest::read(reader)?;
     // Pumpkin 0.3.1+26.4.1-26.70 does not expose MarkerEntity.data NBT; return an empty compound so
     // the client never stalls if a marker request is issued.
     send_payload(
@@ -1744,7 +1788,7 @@ async fn handle_annotation_update(
     state: &Arc<Mutex<PluginState>>,
     player: &Player,
     reader: &mut BufReader<'_>,
-) -> Result<(), String> {
+) -> Result<(), HandlerError> {
     let (enabled, collection_limit, max_pkt_size) = {
         let st = lock_state(state);
         (
@@ -1753,8 +1797,7 @@ async fn handle_annotation_update(
             st.config.raw.maximum_tunnel_packet_size.max(65_536) as usize,
         )
     };
-    let actions = decode_annotation_updates(reader, collection_limit, max_pkt_size)
-        .map_err(|e| e.to_string())?;
+    let actions = decode_annotation_updates(reader, collection_limit, max_pkt_size)?;
     if !enabled || !player_has_axiom_perm(player, AxiomPermission::AnnotationCreate).await {
         return Ok(());
     }
@@ -1814,7 +1857,7 @@ async fn handle_upload_blueprint(
     server: &Server,
     player: &Player,
     reader: &mut BufReader<'_>,
-) -> Result<(), String> {
+) -> Result<(), HandlerError> {
     let (enabled, max_block_state_id, max_bytes, data_folder) = {
         let st = lock_state(state);
         (
@@ -1828,15 +1871,17 @@ async fn handle_upload_blueprint(
         )
     };
 
-    let path_str = reader.read_string(32_767).map_err(|e| e.to_string())?;
-    let bp = RawBlueprint::read_wire(reader, max_block_state_id, max_bytes)
-        .map_err(|e| e.to_string())?;
+    let path_str = reader.read_string(32_767)?;
+    let bp = RawBlueprint::read_wire(reader, max_block_state_id, max_bytes)?;
 
     if !enabled || !player_has_axiom_perm(player, AxiomPermission::BlueprintUpload).await {
         return Ok(());
     }
     let Some(rel_path) = sanitize_blueprint_relative_path(&path_str, true) else {
-        return Err(format!("invalid blueprint upload path: {path_str}"));
+        return Err(HandlerError::Owned(crate::concat_strs(&[
+            "invalid blueprint upload path: ",
+            &path_str,
+        ])));
     };
 
     let max_nbt = lock_state(state).config.nbt_accounter_limit();
@@ -1878,14 +1923,18 @@ async fn handle_upload_blueprint(
             ret
         },
         max_nbt,
-    )
-    .map_err(|e| e.to_string())?;
+    )?;
 
     let target_file = data_folder.join("blueprints").join(&rel_path);
     if let Some(parent) = target_file.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    fs::write(&target_file, encoded).map_err(|e| format!("failed to write blueprint: {e}"))?;
+    write_file_bytes(&target_file, &encoded).map_err(|e| {
+        HandlerError::Owned(crate::concat_strs(&[
+            "failed to write blueprint: ",
+            crate::io_error_str(&e),
+        ]))
+    })?;
 
     // Scan once and broadcast the refreshed manifest to all active Axiom players with permission
     let active_uuids = active_session_uuids(state);
@@ -1906,8 +1955,8 @@ async fn handle_request_blueprint(
     state: &Arc<Mutex<PluginState>>,
     player: &Player,
     reader: &mut BufReader<'_>,
-) -> Result<(), String> {
-    let path_str = reader.read_string(32_767).map_err(|e| e.to_string())?;
+) -> Result<(), HandlerError> {
+    let path_str = reader.read_string(32_767)?;
     let (enabled, data_folder, void_air_id, structure_void_id, max_block_state_id, max_nbt) = {
         let st = lock_state(state);
         (
@@ -1933,7 +1982,7 @@ async fn handle_request_blueprint(
     if meta.len() > MAX_BLUEPRINT_FILE_BYTES {
         return Ok(());
     }
-    let Ok(bytes) = fs::read(&file_path) else {
+    let Ok(bytes) = read_file_bytes(&file_path) else {
         return Ok(());
     };
 
@@ -1962,8 +2011,7 @@ async fn handle_request_blueprint(
         void_air_id,
         structure_void_id,
         max_nbt,
-    )
-    .map_err(|e| e.to_string())?;
+    )?;
 
     let payload = encode_s2c_response_blueprint(&path_str, &bp, max_block_state_id);
     send_payload(player, s2c::RESPONSE_BLUEPRINT, payload).await;

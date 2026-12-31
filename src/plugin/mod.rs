@@ -77,11 +77,16 @@ fn register_all_permissions(context: &Context) {
         let node = perm.pumpkin_node();
         if let Err(err) = context.register_permission(&Permission {
             node: node.clone(),
-            description: format!("Axiom permission {}", perm.node()),
+            description: crate::concat_strs(&["Axiom permission ", perm.node()]),
             default: PermissionDefault::Op(PermissionLevel::Two),
             children,
         }) {
-            log_warn(&format!("Failed to register permission {node}: {err}"));
+            log_warn(&crate::concat_strs(&[
+                "Failed to register permission ",
+                &node,
+                ": ",
+                &err,
+            ]));
         }
     }
 
@@ -91,9 +96,10 @@ fn register_all_permissions(context: &Context) {
         default: PermissionDefault::Op(PermissionLevel::Two),
         children: Vec::new(),
     }) {
-        log_warn(&format!(
-            "Failed to register permission axiom-pumpkin-plugin:axiom.debug: {err}"
-        ));
+        log_warn(&crate::concat_strs(&[
+            "Failed to register permission axiom-pumpkin-plugin:axiom.debug: ",
+            &err,
+        ]));
     }
 }
 
@@ -301,10 +307,14 @@ impl wit::Guest for AxiomComponent {
             tasks.push(t2);
         }
 
-        log_info(&format!(
-            "AxiomPumpkinPlugin v{} loaded (Axiom API v{API_VERSION}, MC protocol {PROTOCOL_VERSION}, accepts 778-779)",
-            env!("CARGO_PKG_VERSION")
-        ));
+        let mut loaded = String::from("AxiomPumpkinPlugin v");
+        loaded.push_str(env!("CARGO_PKG_VERSION"));
+        loaded.push_str(" loaded (Axiom API v");
+        crate::push_i64(&mut loaded, i64::from(API_VERSION));
+        loaded.push_str(", MC protocol ");
+        crate::push_i64(&mut loaded, i64::from(PROTOCOL_VERSION));
+        loaded.push_str(", accepts 778-779)");
+        log_info(&loaded);
         Ok(())
     }
 
@@ -384,15 +394,28 @@ impl wit::Guest for AxiomComponent {
             let st = state.lock().unwrap_or_else(|e| e.into_inner());
             let active_count = st.sessions.iter().filter(|(_, s)| s.active).count();
             let total_sessions = st.sessions.len();
-            format!(
-                "AxiomPumpkinPlugin v{} | API v{API_VERSION} | MC protocol {PROTOCOL_VERSION} (accepts 778-779) | active players: {active_count}/{total_sessions} | rate limit: {} sections/s | annotations: {} | blueprints: {} | world properties: {} | relight buffer edits: {}",
-                env!("CARGO_PKG_VERSION"),
-                st.config.effective_rate_limit(),
-                st.config.raw.allow_annotations,
-                st.config.raw.blueprint_sharing,
-                st.config.raw.world_properties,
-                st.config.raw.relight_buffer_edits,
-            )
+            let mut s = String::with_capacity(200);
+            s.push_str("AxiomPumpkinPlugin v");
+            s.push_str(env!("CARGO_PKG_VERSION"));
+            s.push_str(" | API v");
+            crate::push_i64(&mut s, i64::from(API_VERSION));
+            s.push_str(" | MC protocol ");
+            crate::push_i64(&mut s, i64::from(PROTOCOL_VERSION));
+            s.push_str(" (accepts 778-779) | active players: ");
+            crate::push_u64(&mut s, active_count as u64);
+            s.push('/');
+            crate::push_u64(&mut s, total_sessions as u64);
+            s.push_str(" | rate limit: ");
+            crate::push_i64(&mut s, i64::from(st.config.effective_rate_limit()));
+            s.push_str(" sections/s | annotations: ");
+            crate::push_bool(&mut s, st.config.raw.allow_annotations);
+            s.push_str(" | blueprints: ");
+            crate::push_bool(&mut s, st.config.raw.blueprint_sharing);
+            s.push_str(" | world properties: ");
+            crate::push_bool(&mut s, st.config.raw.world_properties);
+            s.push_str(" | relight buffer edits: ");
+            crate::push_bool(&mut s, st.config.raw.relight_buffer_edits);
+            s
         };
         sender.send_message(TextComponent::text(&summary).color_named(NamedColor::Aqua));
         Ok(1)

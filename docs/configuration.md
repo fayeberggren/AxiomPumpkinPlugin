@@ -27,4 +27,4 @@ On first load, the plugin writes defaults to `plugins/data/axiom-pumpkin-plugin/
 | `blacklist_entities` | string array | `[]` | Entity type IDs forbidden for spawn, manipulate, and delete. |
 | `disallowed_blocks` | string array | `[]` | Block IDs forbidden from placement through Axiom (for example `"minecraft:command_block"`). |
 
-World regex filters use `regex-lite` (standard regex syntax without Unicode property classes such as `\p{...}`).
+World regex filters use the built-in Thompson NFA regular expression engine (standard regex syntax with anchors `^`/`$`, alternation `|`, groups `(...)`/`(?:...)`, inline flags `(?i)`/`(?s)`/`(?m)`, character classes `[a-z]`/`[^...]`, shorthands `\d`/`\w`/`\s`, and quantifiers `*`/`+`/`?`/`{m,n}`).

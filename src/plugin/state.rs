@@ -1,6 +1,41 @@
 use std::fs;
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+
+/// Reads an entire file using a plain `File::read` loop (avoids `std::io::default_read_to_end`
+/// and `io::Error::new` custom-error vtables).
+///
+/// Time complexity: O(n) in file length `n`.
+pub fn read_file_bytes(path: &Path) -> io::Result<Vec<u8>> {
+    let mut file = fs::File::open(path)?;
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) => return Ok(out),
+            Ok(n) => out.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Writes `data` to `path` using a plain `File::write` loop (avoids `Write::write_all` pulling
+/// in `Box<dyn Error>` / `strerror` formatting tables).
+///
+/// Time complexity: O(n) in `data.len()`.
+pub fn write_file_bytes(path: &Path, mut data: &[u8]) -> io::Result<()> {
+    let mut file = fs::File::create(path)?;
+    while !data.is_empty() {
+        match file.write(data) {
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+            Ok(n) => data = &data[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
 
 pub const MAX_BLUEPRINT_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_ANNOTATION_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -192,18 +227,32 @@ impl PluginState {
 
 pub fn load_or_create_config(data_folder: &Path) -> CompiledConfig {
     let config_path = data_folder.join("config.toml");
-    match fs::read_to_string(&config_path) {
-        Ok(content) => match CompiledConfig::from_toml(&content) {
-            Ok(cfg) => return cfg,
-            Err(err) => {
-                log_warn(&format!(
-                    "Failed to parse config.toml: {err}; using defaults without overwriting file"
-                ));
+    match read_file_bytes(&config_path) {
+        Ok(raw_bytes) => match std::str::from_utf8(&raw_bytes) {
+            Ok(content) => match CompiledConfig::from_toml(content) {
+                Ok(cfg) => return cfg,
+                Err(err) => {
+                    log_warn(&crate::concat_strs(&[
+                        "Failed to parse config.toml: ",
+                        err.0,
+                        "; using defaults without overwriting file",
+                    ]));
+                    return CompiledConfig::compile(AxiomConfig::default());
+                }
+            },
+            Err(_) => {
+                log_warn(
+                    "Failed to read config.toml: invalid utf-8; using defaults without overwriting file",
+                );
                 return CompiledConfig::compile(AxiomConfig::default());
             }
         },
         Err(err) if err.kind() != io::ErrorKind::NotFound => {
-            log_warn(&format!("Failed to read config.toml: {err}; using defaults"));
+            log_warn(&crate::concat_strs(&[
+                "Failed to read config.toml: ",
+                crate::io_error_str(&err),
+                "; using defaults",
+            ]));
             return CompiledConfig::compile(AxiomConfig::default());
         }
         Err(_) => {}
@@ -212,9 +261,12 @@ pub fn load_or_create_config(data_folder: &Path) -> CompiledConfig {
     let compiled = CompiledConfig::compile(AxiomConfig::default());
     let _ = fs::create_dir_all(data_folder);
     if let Ok(rendered) = compiled.to_toml_pretty()
-        && let Err(err) = fs::write(&config_path, rendered)
+        && let Err(err) = write_file_bytes(&config_path, rendered.as_bytes())
     {
-        log_warn(&format!("Could not write default config.toml: {err}"));
+        log_warn(&crate::concat_strs(&[
+            "Could not write default config.toml: ",
+            crate::io_error_str(&err),
+        ]));
     }
     compiled
 }
@@ -240,21 +292,21 @@ fn load_world_annotations(data_folder: &Path, world_name: &str) -> WorldAnnotati
         return WorldAnnotations::new();
     };
     if meta.len() > MAX_ANNOTATION_FILE_BYTES {
-        log_warn(&format!(
-            "Skipping oversized annotation file for {world_name} ({} bytes)",
-            meta.len()
-        ));
+        let mut msg = crate::concat_strs(&["Skipping oversized annotation file for ", world_name, " ("]);
+        crate::push_u64(&mut msg, meta.len());
+        msg.push_str(" bytes)");
+        log_warn(&msg);
         return WorldAnnotations::new();
     }
-    let Ok(bytes) = fs::read(&path) else {
+    let Ok(bytes) = read_file_bytes(&path) else {
         return WorldAnnotations::new();
     };
     match WorldAnnotations::load_bytes(&bytes) {
         Ok(store) => store,
         Err(err) => {
-            log_warn(&format!(
-                "Failed to load annotations for {world_name}: {err}"
-            ));
+            let mut msg = crate::concat_strs(&["Failed to load annotations for ", world_name, ": "]);
+            err.write_message(&mut msg);
+            log_warn(&msg);
             WorldAnnotations::new()
         }
     }
@@ -265,10 +317,13 @@ pub fn save_world_annotations_bytes(data_folder: &Path, world_name: &str, bytes:
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    if let Err(err) = fs::write(&path, bytes) {
-        log_warn(&format!(
-            "Failed to save annotations for {world_name}: {err}"
-        ));
+    if let Err(err) = write_file_bytes(&path, bytes) {
+        log_warn(&crate::concat_strs(&[
+            "Failed to save annotations for ",
+            world_name,
+            ": ",
+            crate::io_error_str(&err),
+        ]));
     }
 }
 
@@ -436,14 +491,14 @@ pub fn scan_blueprint_manifest(
 ) -> Vec<(String, BlueprintHeader, Vec<u8>)> {
     let root = data_folder.join("blueprints");
     let mut entries = Vec::new();
-    collect_blueprints(&root, &root, 0, max_nbt_bytes, &mut entries);
+    collect_blueprints(&root, "", 0, max_nbt_bytes, &mut entries);
     crate::sort_by(&mut entries, |a, b| a.0.cmp(&b.0));
     entries
 }
 
 fn collect_blueprints(
-    root: &Path,
     dir: &Path,
+    rel_prefix: &str,
     depth: usize,
     max_nbt_bytes: usize,
     out: &mut Vec<(String, BlueprintHeader, Vec<u8>)>,
@@ -458,24 +513,25 @@ fn collect_blueprints(
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
+        let os_name = entry.file_name();
+        let Some(name) = os_name.to_str() else {
+            continue;
+        };
         let path = entry.path();
         if file_type.is_dir() {
-            collect_blueprints(root, &path, depth + 1, max_nbt_bytes, out);
-        } else if file_type.is_file() && path.extension().and_then(|e| e.to_str()) == Some("bp") {
+            let next_prefix = crate::concat_strs(&[rel_prefix, "/", name]);
+            collect_blueprints(&path, &next_prefix, depth + 1, max_nbt_bytes, out);
+        } else if file_type.is_file()
+            && let Some(stem) = name.strip_suffix(".bp")
+            && !stem.is_empty()
+        {
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
             if meta.len() > MAX_BLUEPRINT_FILE_BYTES {
                 continue;
             }
-            let Ok(rel) = path.strip_prefix(root) else {
-                continue;
-            };
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
-            let stripped = rel_str.strip_suffix(".bp").unwrap_or(&rel_str);
-            let mut key = String::with_capacity(1 + stripped.len());
-            key.push('/');
-            key.push_str(stripped);
+            let key = crate::concat_strs(&[rel_prefix, "/", stem]);
             if let Ok(mut file) = fs::File::open(&path)
                 && let Ok((header, thumb)) = read_bp_manifest_from_reader(
                     &mut file,
@@ -524,11 +580,12 @@ pub async fn send_server_heightmaps(player: &Player, data_folder: &Path) {
         if meta.len() == 0 || meta.len() > MAX_HEIGHTMAP_BYTES as u64 {
             continue;
         }
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        let os_name = entry.file_name();
+        let Some(name) = os_name.to_str() else {
             continue;
         };
-        if let Ok(bytes) = fs::read(&path)
+        let path = entry.path();
+        if let Ok(bytes) = read_file_bytes(&path)
             && !bytes.is_empty()
             && bytes.len() <= MAX_HEIGHTMAP_BYTES
         {

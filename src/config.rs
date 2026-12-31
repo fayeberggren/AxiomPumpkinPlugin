@@ -1,6 +1,6 @@
 use std::fmt;
 
-use regex_lite::Regex;
+use crate::regex::Regex;
 
 use crate::protocol::{
     DEFAULT_COLLECTION_READ_LIMIT, DEFAULT_MAX_TUNNEL_PACKET_SIZE, DEFAULT_NBT_ACCOUNTER_LIMIT,
@@ -620,7 +620,8 @@ fn push_escaped_str(out: &mut String, s: &str) {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => {
-                let _ = fmt::write(out, format_args!("\\u{:04X}", c as u32));
+                out.push_str("\\u");
+                crate::push_hex4(out, c as u32);
             }
             c => out.push(c),
         }
@@ -640,42 +641,63 @@ fn push_str_array(out: &mut String, key: &str, items: &[String]) {
     out.push_str("]\n");
 }
 
+fn push_i32_kv(out: &mut String, key: &str, val: i32) {
+    out.push_str(key);
+    out.push_str(" = ");
+    crate::push_i64(out, i64::from(val));
+    out.push('\n');
+}
+
+fn push_bool_kv(out: &mut String, key: &str, val: bool) {
+    out.push_str(key);
+    out.push_str(" = ");
+    crate::push_bool(out, val);
+    out.push('\n');
+}
+
+fn push_str_kv(out: &mut String, key: &str, val: &str) {
+    out.push_str(key);
+    out.push_str(" = \"");
+    out.push_str(val);
+    out.push_str("\"\n");
+}
+
 fn format_config_toml(cfg: &AxiomConfig) -> String {
     let mut out = String::with_capacity(640);
-    let _ = fmt::write(
+    push_i32_kv(&mut out, "block_buffer_rate_limit", cfg.block_buffer_rate_limit);
+    push_i32_kv(&mut out, "infinite_reach_limit", cfg.infinite_reach_limit);
+    push_i32_kv(&mut out, "max_chunk_load_distance", cfg.max_chunk_load_distance);
+    push_i32_kv(&mut out, "tunnel_split_size", cfg.tunnel_split_size);
+    push_i32_kv(&mut out, "maximum_tunnel_packet_size", cfg.maximum_tunnel_packet_size);
+    push_bool_kv(
         &mut out,
-        format_args!(
-            "block_buffer_rate_limit = {}\n\
-             infinite_reach_limit = {}\n\
-             max_chunk_load_distance = {}\n\
-             tunnel_split_size = {}\n\
-             maximum_tunnel_packet_size = {}\n\
-             allow_large_payload_for_all_packets = {}\n\
-             allow_annotations = {}\n\
-             blueprint_sharing = {}\n\
-             server_heightmaps = {}\n\
-             world_properties = {}\n\
-             relight_buffer_edits = {}\n\
-             log_large_block_buffer_changes = {}\n\
-             disable_entity_sanitization = {}\n\
-             unsupported_axiom_version = \"{}\"\n\
-             incompatible_data_version = \"{}\"\n",
-            cfg.block_buffer_rate_limit,
-            cfg.infinite_reach_limit,
-            cfg.max_chunk_load_distance,
-            cfg.tunnel_split_size,
-            cfg.maximum_tunnel_packet_size,
-            cfg.allow_large_payload_for_all_packets,
-            cfg.allow_annotations,
-            cfg.blueprint_sharing,
-            cfg.server_heightmaps,
-            cfg.world_properties,
-            cfg.relight_buffer_edits,
-            cfg.log_large_block_buffer_changes,
-            cfg.disable_entity_sanitization,
-            cfg.unsupported_axiom_version.as_str(),
-            cfg.incompatible_data_version.as_str(),
-        ),
+        "allow_large_payload_for_all_packets",
+        cfg.allow_large_payload_for_all_packets,
+    );
+    push_bool_kv(&mut out, "allow_annotations", cfg.allow_annotations);
+    push_bool_kv(&mut out, "blueprint_sharing", cfg.blueprint_sharing);
+    push_bool_kv(&mut out, "server_heightmaps", cfg.server_heightmaps);
+    push_bool_kv(&mut out, "world_properties", cfg.world_properties);
+    push_bool_kv(&mut out, "relight_buffer_edits", cfg.relight_buffer_edits);
+    push_bool_kv(
+        &mut out,
+        "log_large_block_buffer_changes",
+        cfg.log_large_block_buffer_changes,
+    );
+    push_bool_kv(
+        &mut out,
+        "disable_entity_sanitization",
+        cfg.disable_entity_sanitization,
+    );
+    push_str_kv(
+        &mut out,
+        "unsupported_axiom_version",
+        cfg.unsupported_axiom_version.as_str(),
+    );
+    push_str_kv(
+        &mut out,
+        "incompatible_data_version",
+        cfg.incompatible_data_version.as_str(),
     );
     push_str_array(&mut out, "whitelist_world_regex", &cfg.whitelist_world_regex);
     push_str_array(&mut out, "blacklist_world_regex", &cfg.blacklist_world_regex);

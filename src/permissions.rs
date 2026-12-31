@@ -11,14 +11,14 @@ macro_rules! define_permissions {
             pub const ALL_VARIANTS: &'static [Self] = &[$(Self::$variant),*];
             pub const COUNT: usize = Self::ALL_VARIANTS.len();
             const PARENTS: &'static [Option<Self>] = &[$($parent),*];
-            const NODES: &'static [&'static str] = &[$($node),*];
+            const NODES: crate::PackedStrTable = crate::packed_str_table![$($node),*];
 
             pub const fn parent(self) -> Option<Self> {
                 Self::PARENTS[self as usize]
             }
 
-            pub const fn node(self) -> &'static str {
-                Self::NODES[self as usize]
+            pub fn node(self) -> &'static str {
+                Self::NODES.get(self as usize).unwrap_or("")
             }
         }
     };
@@ -159,7 +159,7 @@ impl AxiomPermission {
     }
 
     /// Name sent to the Axiom client inside `axiom:restrictions` (`DEFAULT` serialises as `"axiom.*"`).
-    pub const fn wire_name(self) -> &'static str {
+    pub fn wire_name(self) -> &'static str {
         if matches!(self, Self::Default) {
             "axiom.*"
         } else {

@@ -1,8 +1,10 @@
+use crate::PackedStrTable;
+
 /// Total biome count in Minecraft 26.4 / Pumpkin 0.3.0+26.4-26.70.
 pub const BIOME_COUNT: usize = 68;
 
 /// Ordered table of Minecraft 26.4 biome registry paths whose index matches Pumpkin's `Biome.id` (0..67).
-pub const BIOME_REGISTRY_PATHS: [&str; BIOME_COUNT] = [
+pub const BIOME_REGISTRY_PATHS: PackedStrTable = crate::packed_str_table![
     "badlands",
     "bamboo_jungle",
     "basalt_deltas",
@@ -79,13 +81,13 @@ pub const BIOME_REGISTRY_PATHS: [&str; BIOME_COUNT] = [
 pub fn biome_id_from_identifier(identifier: &str) -> Option<u8> {
     let path = identifier.strip_prefix("minecraft:").unwrap_or(identifier);
     BIOME_REGISTRY_PATHS
-        .binary_search(&path)
+        .binary_search(path)
         .ok()
         .map(|idx| idx as u8)
 }
 
 /// Strictly sorted self-named block entity IDs where block name `"<id>"` maps to `"minecraft:<id>"`.
-const SELF_NAMED_BLOCK_ENTITIES: [&str; 36] = [
+const SELF_NAMED_BLOCK_ENTITIES: PackedStrTable = crate::packed_str_table![
     "minecraft:barrel",
     "minecraft:beacon",
     "minecraft:bell",
@@ -130,10 +132,22 @@ const SELF_NAMED_BLOCK_ENTITIES: [&str; 36] = [
 /// Time complexity: O(log K) via binary search over `SELF_NAMED_BLOCK_ENTITIES` (`K = 36`).
 pub fn block_entity_id_for_block(block_name: &str) -> Option<&'static str> {
     let name = block_name.strip_prefix("minecraft:").unwrap_or(block_name);
-    if let Ok(idx) =
-        SELF_NAMED_BLOCK_ENTITIES.binary_search_by_key(&name, |entry| &entry["minecraft:".len()..])
+    let mut stack = [0u8; 64];
+    let full = if block_name.starts_with("minecraft:") {
+        Some(block_name)
+    } else if "minecraft:".len() + name.len() <= stack.len() {
+        stack[.."minecraft:".len()].copy_from_slice(b"minecraft:");
+        stack["minecraft:".len().."minecraft:".len() + name.len()]
+            .copy_from_slice(name.as_bytes());
+        // SAFETY: both `"minecraft:"` and `name` are valid UTF-8.
+        Some(unsafe { core::str::from_utf8_unchecked(&stack[.."minecraft:".len() + name.len()]) })
+    } else {
+        None
+    };
+    if let Some(key) = full
+        && let Ok(idx) = SELF_NAMED_BLOCK_ENTITIES.binary_search(key)
     {
-        return Some(SELF_NAMED_BLOCK_ENTITIES[idx]);
+        return SELF_NAMED_BLOCK_ENTITIES.get(idx);
     }
     match name {
         "beehive" | "bee_nest" => Some("minecraft:beehive"),
@@ -155,7 +169,9 @@ pub fn block_entity_id_for_block(block_name: &str) -> Option<&'static str> {
         _ if name.ends_with("_sign") => Some("minecraft:sign"),
         _ if name.ends_with("_skull") || name.ends_with("_head") => Some("minecraft:skull"),
         _ if name.ends_with("_shelf") || name == "shelf" => Some("minecraft:shelf"),
-        _ if name.contains("copper_golem_statue") => Some("minecraft:copper_golem_statue"),
+        _ if name == "copper_golem_statue" || name.ends_with("_copper_golem_statue") => {
+            Some("minecraft:copper_golem_statue")
+        }
         _ => None,
     }
 }

@@ -138,7 +138,10 @@ impl NbtCompound {
     ///
     /// Time complexity: O(k) in the number of entries `k`.
     pub fn insert(&mut self, key: impl Into<String>, value: NbtTag) {
-        let key = key.into();
+        self.insert_owned(key.into(), value);
+    }
+
+    fn insert_owned(&mut self, key: String, value: NbtTag) {
         if let Some((_, existing)) = self.entries.iter_mut().find(|(k, _)| *k == key) {
             *existing = value;
         } else {
@@ -516,7 +519,7 @@ fn merge_axiom_nbt_depth(target: &mut NbtCompound, delta: &NbtCompound, depth: u
 
 /// Strictly sorted entity NBT keys permitted when `disable_entity_sanitization` is false
 /// (matches AxiomPaperPlugin).
-const ALLOWED_ENTITY_KEYS: [&str; 43] = [
+const ALLOWED_ENTITY_KEYS: crate::PackedStrTable = crate::packed_str_table![
     "ArmorItems",
     "CustomName",
     "CustomNameVisible",
@@ -566,7 +569,7 @@ const ALLOWED_ENTITY_KEYS: [&str; 43] = [
 ///
 /// Time complexity: O(n log K) in the total number of keys `n` and allowlist size `K = 43`.
 pub fn sanitize_entity_nbt(root: &mut NbtCompound) {
-    root.retain(|key, _| ALLOWED_ENTITY_KEYS.binary_search(&key).is_ok());
+    root.retain(|key, _| ALLOWED_ENTITY_KEYS.binary_search(key).is_ok());
     if let Some(NbtTag::List(passengers)) = root.get_mut("Passengers") {
         for passenger in passengers {
             if let NbtTag::Compound(c) = passenger {

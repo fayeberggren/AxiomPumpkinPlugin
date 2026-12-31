@@ -10,7 +10,7 @@ use crate::protocol::nbt::{NbtCompound, NbtTag};
 macro_rules! define_entity_types {
     ($($name:literal => $variant:ident,)*) => {
         /// Strictly sorted bare Minecraft registry keys matching Pumpkin's `EntityType` enum order.
-        const ENTITY_NAMES: &[&str] = &[$($name),*];
+        const ENTITY_NAMES: crate::PackedStrTable = crate::packed_str_table![$($name),*];
         const ENTITY_VARIANTS: &[EntityType] = &[$(EntityType::$variant),*];
     };
 }
@@ -187,7 +187,7 @@ define_entity_types! {
 /// Time complexity: O(log E) via binary search over `ENTITY_NAMES` (`E = 163`).
 pub fn parse_entity_type(id: &str) -> Option<EntityType> {
     let key = id.strip_prefix("minecraft:").unwrap_or(id);
-    let idx = ENTITY_NAMES.binary_search(&key).ok()?;
+    let idx = ENTITY_NAMES.binary_search(key).ok()?;
     let variant = ENTITY_VARIANTS[idx];
     (variant != EntityType::Player).then_some(variant)
 }
@@ -196,7 +196,7 @@ pub fn parse_entity_type(id: &str) -> Option<EntityType> {
 ///
 /// Time complexity: O(1) direct index into `ENTITY_NAMES`.
 pub fn entity_type_key(et: EntityType) -> &'static str {
-    ENTITY_NAMES.get(et as usize).copied().unwrap_or("unknown")
+    ENTITY_NAMES.get(et as usize).unwrap_or("unknown")
 }
 
 /// Converts a Pumpkin [`EntityType`] back to its `"minecraft:..."` identifier.

@@ -963,7 +963,38 @@ fn flat_toml_parser_and_rfc1952_gzip_edge_cases() {
     assert!(gzip_decompress_with_limit(&gz, 4096).is_err());
     gz[crc_idx] ^= 0xFF;
 
-    // Interop with system `gzip` CLI (which emits FNAME / OS flags).
+    // Interop with system `gzip` CLI (both decompressing our output and decoding `gzip -c` output).
+    let mut big_payload = Vec::with_capacity(40_000);
+    for i in 0..40_000usize {
+        big_payload.push(if i < 4000 {
+            b'A'
+        } else if i % 97 < 12 {
+            (i % 251) as u8
+        } else {
+            b"AxiomBlueprintBlockPalette"[i % 26]
+        });
+    }
+    let big_gz = gzip_compress(&big_payload);
+    assert!(big_gz.len() < big_payload.len() / 2);
+    assert_eq!(
+        gzip_decompress_with_limit(&big_gz, 65_536).unwrap(),
+        big_payload
+    );
+    for tiny in [&[][..], &[0u8][..], &[0xFF, 0x01][..], &b"abc"[..]] {
+        let g = gzip_compress(tiny);
+        assert_eq!(gzip_decompress_with_limit(&g, 1024).unwrap(), tiny);
+    }
+    if let Ok(mut child) = Command::new("gzip")
+        .args(["-d", "-c"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+    {
+        child.stdin.as_mut().unwrap().write_all(&big_gz).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, big_payload);
+    }
     if let Ok(mut child) = Command::new("gzip")
         .args(["-c", "-n"])
         .stdin(Stdio::piped())
@@ -1083,4 +1114,66 @@ fn flat_toml_parser_and_rfc1952_gzip_edge_cases() {
     assert_eq!(hdr.name, "Streamed");
     assert_eq!(thumb, vec![1, 2, 3, 4]);
     assert!((cursor.position() as usize) < file_bytes.len());
+}
+
+#[test]
+fn thompson_nfa_regex_suite() {
+    use axiom_pumpkin_plugin::regex::Regex;
+
+    let cases: &[(&str, &[&str], &[&str])] = &[
+        ("^build_\\d+$", &["build_0", "build_42"], &["my_build_1", "build_", "build_1a"]),
+        ("(?i)^creative[-_][a-z0-9]{1,4}$", &["CREATIVE-a1", "Creative_9z"], &["creative-", "creative_12345"]),
+        ("^(overworld|world_nether|world_the_end)$", &["overworld", "world_nether"], &["world", "overworld2"]),
+        ("plot_[^0-9]+", &["plot_abc", "x_plot_a"], &["plot_123", "plot_"]),
+        ("a{2,3}b?", &["aa", "aaa", "aab", "xxaaab"], &["a", "b"]),
+        ("^$", &[""], &["a"]),
+        ("(?:foo|bar)+\\.[a-z]+", &["foobar.txt", "foo.a"], &["baz.txt", "fooXtxt"]),
+        ("(?m)^line2$", &["line1\nline2\nline3"], &["line1line2"]),
+        ("(?s)a.b", &["a\nb", "axb"], &["ab"]),
+        ("[]a]", &["]", "a"], &["b"]),
+        ("[-a-]", &["-", "a"], &["b"]),
+        ("((?i)ab)cd", &["ABcd", "abcd"], &["ABCD"]),
+        ("a*?b", &["b", "aaab"], &["aaa"]),
+        ("(?i){foo}", &["{FOO}", "{foo}"], &["foo"]),
+    ];
+    for &(pat, yes, no) in cases {
+        let re = Regex::new(pat).unwrap_or_else(|_| panic!("failed to compile {pat}"));
+        for &s in yes {
+            assert!(re.is_match(s), "pattern {pat:?} should match {s:?}");
+        }
+        for &s in no {
+            assert!(!re.is_match(s), "pattern {pat:?} should NOT match {s:?}");
+        }
+    }
+
+    // Pathological ReDoS pattern runs in linear time without backtracking blowup.
+    let redos = Regex::new("^(a+)+b$").unwrap();
+    assert!(!redos.is_match(&"a".repeat(64)));
+    assert!(redos.is_match(&format!("{}b", "a".repeat(64))));
+
+    // Zero-length loop terminates cleanly.
+    let zero_loop = Regex::new("(a*)*b").unwrap();
+    assert!(zero_loop.is_match("b"));
+    assert!(!zero_loop.is_match("aaaa"));
+
+    // Invalid syntax and excessive repeat counts fail cleanly.
+    for bad in [
+        "[unclosed",
+        "(unclosed",
+        "unopened)",
+        "*leading",
+        "a**",
+        "a++",
+        "a{1}{2}",
+        "a{5,2}",
+        "a{99999}",
+        "a{99999999999999999999999}",
+        "[z-a]",
+        "(?z)a",
+        "(?i-)",
+        "(?-:a)",
+        "\\q",
+    ] {
+        assert!(Regex::new(bad).is_err(), "expected {bad:?} to fail");
+    }
 }

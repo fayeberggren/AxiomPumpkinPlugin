@@ -1,12 +1,12 @@
-use std::cell::RefCell;
-use std::io::Read;
+use std::sync::Mutex;
 
 use ruzstd::decoding::{BlockDecodingStrategy, Dictionary, FrameDecoder};
+use ruzstd::io::Read;
 
 use super::{BufWriter, ProtoResult, ProtocolError};
 
 /// Raw-deflated Zstandard dictionary bundled from Moulberry/AxiomPaperPlugin (MIT) and
-/// inflated once per thread on first block-entity decode.
+/// inflated once on first block-entity decode.
 const BLOCK_ENTITIES_DICT_DEFLATE: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/block_entities_v1.dict.deflate"));
 
@@ -16,14 +16,25 @@ include!(concat!(env!("OUT_DIR"), "/block_entities_dict_id.rs"));
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 const MAX_RAW_BLOCK_LEN: usize = 128 * 1024;
 
-thread_local! {
-    static PLAIN_DECODER: RefCell<FrameDecoder> = RefCell::new(FrameDecoder::new());
-    static DICT_DECODER: RefCell<Option<FrameDecoder>> = const { RefCell::new(None) };
+struct ZstdDecoders {
+    plain: FrameDecoder,
+    dict: Option<FrameDecoder>,
+}
+
+static DECODERS: Mutex<Option<ZstdDecoders>> = Mutex::new(None);
+
+fn with_decoders<R>(f: impl FnOnce(&mut ZstdDecoders) -> R) -> R {
+    let mut guard = DECODERS.lock().unwrap_or_else(|e| e.into_inner());
+    let decs = guard.get_or_insert_with(|| ZstdDecoders {
+        plain: FrameDecoder::new(),
+        dict: None,
+    });
+    f(decs)
 }
 
 /// Decompresses a plain Zstandard frame (no dictionary), used by `axiom:tunnel`.
 ///
-/// Reuses a thread-local [`FrameDecoder`] to avoid re-allocating scratch buffers per frame.
+/// Reuses a pooled [`FrameDecoder`] to avoid re-allocating scratch buffers per frame.
 ///
 /// Time complexity: O(n) in the decompressed output size `n`.
 pub fn decompress_plain(
@@ -32,15 +43,14 @@ pub fn decompress_plain(
     max_size: usize,
 ) -> ProtoResult<Vec<u8>> {
     check_size("zstd_uncompressed_size", expected_size, max_size)?;
-    PLAIN_DECODER.with(|cell| {
-        let mut decoder = cell.borrow_mut();
-        decompress_with_decoder(&mut decoder, compressed, expected_size, max_size)
+    with_decoders(|decs| {
+        decompress_with_decoder(&mut decs.plain, compressed, expected_size, max_size)
     })
 }
 
 /// Decompresses a Zstandard frame compressed with Axiom's `block_entities_v1.dict`.
 ///
-/// Decodes `BLOCK_ENTITIES_DICT` once per thread and reuses the [`FrameDecoder`] across frames.
+/// Decodes `BLOCK_ENTITIES_DICT` once and reuses the [`FrameDecoder`] across frames.
 ///
 /// Time complexity: O(n) in the decompressed output size `n`.
 pub fn decompress_block_entity(
@@ -49,9 +59,8 @@ pub fn decompress_block_entity(
     max_size: usize,
 ) -> ProtoResult<Vec<u8>> {
     check_size("block_entity_nbt_size", expected_size, max_size)?;
-    DICT_DECODER.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let decoder = match slot.as_mut() {
+    with_decoders(|decs| {
+        let decoder = match decs.dict.as_mut() {
             Some(dec) => dec,
             None => {
                 let raw_dict = miniz_oxide::inflate::decompress_to_vec(BLOCK_ENTITIES_DICT_DEFLATE)
@@ -61,7 +70,7 @@ pub fn decompress_block_entity(
                 let mut dec = FrameDecoder::new();
                 dec.add_dict(dict)
                     .map_err(|_| ProtocolError::InvalidData("failed to register bundled dict"))?;
-                slot.insert(dec)
+                decs.dict.insert(dec)
             }
         };
         decompress_with_decoder(decoder, compressed, expected_size, max_size)
