@@ -365,11 +365,187 @@ fn crc32_ieee(data: &[u8]) -> u32 {
     !crc
 }
 
-/// Wraps raw DEFLATE output from `miniz_oxide` in a standard RFC 1952 gzip stream.
+struct BitWriter {
+    out: Vec<u8>,
+    bit_buf: u32,
+    bit_count: u32,
+}
+
+impl BitWriter {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            out: Vec::with_capacity(cap),
+            bit_buf: 0,
+            bit_count: 0,
+        }
+    }
+
+    #[inline]
+    fn write_bits(&mut self, bits: u32, count: u32) {
+        self.bit_buf |= bits << self.bit_count;
+        self.bit_count += count;
+        while self.bit_count >= 8 {
+            self.out.push(self.bit_buf as u8);
+            self.bit_buf >>= 8;
+            self.bit_count -= 8;
+        }
+    }
+
+    #[inline]
+    fn write_huff(&mut self, code: u32, len: u32) {
+        self.write_bits(code.reverse_bits() >> (32 - len), len);
+    }
+
+    #[inline]
+    fn write_lit_len(&mut self, sym: u32) {
+        if sym <= 143 {
+            self.write_huff(0x30 + sym, 8);
+        } else if sym <= 255 {
+            self.write_huff(0x190 + (sym - 144), 9);
+        } else if sym <= 279 {
+            self.write_huff(sym - 256, 7);
+        } else {
+            self.write_huff(0xC0 + (sym - 280), 8);
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        if self.bit_count > 0 {
+            self.out.push(self.bit_buf as u8);
+        }
+        self.out
+    }
+}
+
+/// Compresses `raw` as a single RFC 1951 Section 3.2.6 Fixed-Huffman LZ77 DEFLATE stream,
+/// avoiding linking `miniz_oxide`'s ~17 KiB dynamic-Huffman compressor in WASM builds.
+///
+/// Time complexity: O(n) in `raw.len()` (bounded hash-chain probe depth 32).
+fn deflate_fixed_lz77(raw: &[u8]) -> Vec<u8> {
+    const HASH_BITS: usize = 12;
+    const HASH_SIZE: usize = 1 << HASH_BITS;
+    const HASH_MASK: usize = HASH_SIZE - 1;
+    const WIN_SIZE: usize = 32_768;
+    const WIN_MASK: usize = WIN_SIZE - 1;
+    const MAX_CHAIN: usize = 32;
+    const NONE: u32 = u32::MAX;
+
+    let mut bw = BitWriter::with_capacity(raw.len() / 2 + 16);
+    // BFINAL = 1, BTYPE = 01 (Fixed Huffman, RFC 1951 §3.2.6)
+    bw.write_bits(0b011, 3);
+
+    let len = raw.len();
+    if len < 3 {
+        for &b in raw {
+            bw.write_lit_len(u32::from(b));
+        }
+        bw.write_lit_len(256);
+        return bw.finish();
+    }
+
+    let hash3 = |p: usize| -> usize {
+        let v = (usize::from(raw[p]) << 8) ^ (usize::from(raw[p + 1]) << 4) ^ usize::from(raw[p + 2]);
+        (v.wrapping_mul(0x9E37_79B1usize) >> (usize::BITS as usize - HASH_BITS)) & HASH_MASK
+    };
+
+    let mut head = vec![NONE; HASH_SIZE];
+    let mut prev = vec![NONE; WIN_SIZE];
+    let mut pos = 0usize;
+
+    while pos < len {
+        let mut best_len = 0usize;
+        let mut best_dist = 0usize;
+
+        if pos + 3 <= len {
+            let h = hash3(pos);
+            let mut cur = head[h];
+            prev[pos & WIN_MASK] = cur;
+            head[h] = pos as u32;
+
+            let max_match = (len - pos).min(258);
+            let mut steps = 0usize;
+            while cur != NONE && steps < MAX_CHAIN {
+                let cpos = cur as usize;
+                let dist = pos - cpos;
+                if dist == 0 || dist > WIN_SIZE {
+                    break;
+                }
+                if raw[cpos + best_len] == raw[pos + best_len]
+                    && raw[cpos] == raw[pos]
+                    && raw[cpos + 1] == raw[pos + 1]
+                    && raw[cpos + 2] == raw[pos + 2]
+                {
+                    let mut mlen = 3usize;
+                    while mlen < max_match && raw[cpos + mlen] == raw[pos + mlen] {
+                        mlen += 1;
+                    }
+                    if mlen > best_len {
+                        best_len = mlen;
+                        best_dist = dist;
+                        if best_len == max_match {
+                            break;
+                        }
+                    }
+                }
+                let next = prev[cpos & WIN_MASK];
+                if next >= cur {
+                    break;
+                }
+                cur = next;
+                steps += 1;
+            }
+        }
+
+        if best_len >= 3 {
+            // Emit RFC 1951 §3.2.5 length symbol + extra bits
+            if best_len == 258 {
+                bw.write_lit_len(285);
+            } else if best_len <= 10 {
+                bw.write_lit_len(254 + best_len as u32);
+            } else {
+                let l = (best_len - 3) as u32;
+                let msb = 31 - l.leading_zeros();
+                let extra = msb - 2;
+                let code = 257 + 4 * (msb - 1) + ((l >> extra) & 3);
+                bw.write_lit_len(code);
+                bw.write_bits(l & ((1 << extra) - 1), extra);
+            }
+            // Emit RFC 1951 §3.2.5 distance code + extra bits
+            let d = (best_dist - 1) as u32;
+            if d < 4 {
+                bw.write_huff(d, 5);
+            } else {
+                let msb = 31 - d.leading_zeros();
+                let extra = msb - 1;
+                let code = 2 * msb + ((d >> extra) & 1);
+                bw.write_huff(code, 5);
+                bw.write_bits(d & ((1 << extra) - 1), extra);
+            }
+            // Insert skipped positions into the hash chain for subsequent matches
+            let end_pos = pos + best_len;
+            pos += 1;
+            while pos < end_pos && pos + 3 <= len {
+                let h = hash3(pos);
+                prev[pos & WIN_MASK] = head[h];
+                head[h] = pos as u32;
+                pos += 1;
+            }
+            pos = end_pos;
+        } else {
+            bw.write_lit_len(u32::from(raw[pos]));
+            pos += 1;
+        }
+    }
+
+    bw.write_lit_len(256); // End of block
+    bw.finish()
+}
+
+/// Wraps raw RFC 1951 Fixed-Huffman DEFLATE output in a standard RFC 1952 gzip stream.
 ///
 /// Time complexity: O(n) in `raw.len()`.
 pub fn gzip_compress(raw: &[u8]) -> Vec<u8> {
-    let deflated = miniz_oxide::deflate::compress_to_vec(raw, 6);
+    let deflated = deflate_fixed_lz77(raw);
     let mut out = Vec::with_capacity(10 + deflated.len() + 8);
     // RFC 1952 header: ID1=0x1f, ID2=0x8b, CM=8 (deflate), FLG=0, MTIME=0, XFL=0, OS=255
     out.extend_from_slice(&[0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0, 0xFF]);
@@ -493,25 +669,56 @@ pub fn read_bp_manifest_entry(
     read_bp_header_and_thumbnail(&mut r, max_nbt_bytes)
 }
 
+fn read_exact_cb(
+    read_some: &mut dyn FnMut(&mut [u8]) -> ProtoResult<usize>,
+    mut buf: &mut [u8],
+) -> ProtoResult<()> {
+    while !buf.is_empty() {
+        let n = read_some(buf)?;
+        if n == 0 {
+            return Err(ProtocolError::UnexpectedEof);
+        }
+        buf = &mut buf[n..];
+    }
+    Ok(())
+}
+
 /// Reads only the [`BlueprintHeader`] and PNG thumbnail directly from `reader` (e.g. an open
 /// `std::fs::File`) without reading the compressed block/entity body from disk.
 ///
 /// Time complexity: O(h + t) in header length `h` and thumbnail length `t`.
-pub fn read_bp_manifest_from_reader(
-    reader: &mut dyn std::io::Read,
+pub fn read_bp_manifest_from_reader<R: std::io::Read>(
+    reader: &mut R,
     max_nbt_bytes: usize,
     max_thumbnail_bytes: usize,
 ) -> ProtoResult<(BlueprintHeader, Vec<u8>)> {
-    let read_i32_be = |r: &mut dyn std::io::Read| -> ProtoResult<i32> {
+    let mut cb = |buf: &mut [u8]| -> ProtoResult<usize> {
+        loop {
+            match reader.read(buf) {
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err(ProtocolError::UnexpectedEof),
+            }
+        }
+    };
+    read_bp_manifest_inner(&mut cb, max_nbt_bytes, max_thumbnail_bytes)
+}
+
+fn read_bp_manifest_inner(
+    read_some: &mut dyn FnMut(&mut [u8]) -> ProtoResult<usize>,
+    max_nbt_bytes: usize,
+    max_thumbnail_bytes: usize,
+) -> ProtoResult<(BlueprintHeader, Vec<u8>)> {
+    let read_i32_be = |cb: &mut dyn FnMut(&mut [u8]) -> ProtoResult<usize>| -> ProtoResult<i32> {
         let mut b = [0u8; 4];
-        r.read_exact(&mut b).map_err(|_| ProtocolError::UnexpectedEof)?;
+        read_exact_cb(cb, &mut b)?;
         Ok(i32::from_be_bytes(b))
     };
 
-    if read_i32_be(reader)? != BLUEPRINT_MAGIC {
+    if read_i32_be(read_some)? != BLUEPRINT_MAGIC {
         return Err(ProtocolError::InvalidData("not a valid Axiom blueprint file"));
     }
-    let header_len = read_i32_be(reader)?;
+    let header_len = read_i32_be(read_some)?;
     if header_len < 0 {
         return Err(ProtocolError::InvalidData("negative blueprint header len"));
     }
@@ -524,14 +731,12 @@ pub fn read_bp_manifest_from_reader(
         });
     }
     let mut header_bytes = vec![0u8; header_len];
-    reader
-        .read_exact(&mut header_bytes)
-        .map_err(|_| ProtocolError::UnexpectedEof)?;
+    read_exact_cb(read_some, &mut header_bytes)?;
     let mut hr = BufReader::new(&header_bytes);
     let header_nbt = read_named_compound(&mut hr, max_nbt_bytes)?;
     let header = BlueprintHeader::from_nbt(&header_nbt);
 
-    let thumb_len = read_i32_be(reader)?;
+    let thumb_len = read_i32_be(read_some)?;
     if thumb_len < 0 {
         return Err(ProtocolError::InvalidData("negative thumbnail len"));
     }
@@ -544,9 +749,7 @@ pub fn read_bp_manifest_from_reader(
         });
     }
     let mut thumbnail = vec![0u8; thumb_len];
-    reader
-        .read_exact(&mut thumbnail)
-        .map_err(|_| ProtocolError::UnexpectedEof)?;
+    read_exact_cb(read_some, &mut thumbnail)?;
     Ok((header, thumbnail))
 }
 
