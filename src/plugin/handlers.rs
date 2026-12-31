@@ -1,11 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::sync::{Arc, Mutex};
 
 use pumpkin_plugin_api::{
     EntityType, GameRule, GameRuleValue, Player, Server, TextComponent, World,
     common::{BlockPos as WitBlockPos, GameMode, NamedColor},
-    host::world::{BlockFlags, block_state_to_info, resolve_block_state},
+    host::world::{BlockFlags, block_state_to_info},
     player::{JavaKickOptions, SocketTeardownPolicy, get_world_players},
 };
 
@@ -19,18 +19,19 @@ use crate::blueprints::{
 };
 use crate::config::MismatchAction;
 use crate::permissions::AxiomPermission;
-use crate::plugin::biomes::{biome_from_id, biome_to_id};
+use crate::plugin::biomes::biome_from_id;
 use crate::plugin::entities::{
-    apply_nbt_to_entity, entity_type_to_id, parse_entity_type, synthesize_entity_nbt,
+    apply_nbt_to_entity, entity_type_key, parse_entity_type, synthesize_entity_nbt,
 };
 use crate::plugin::state::{
-    PlayerSession, PluginState, compute_player_restrictions, find_world_by_dimension,
-    player_has_axiom_perm, send_blueprint_manifest, send_payload, send_restrictions,
-    send_server_heightmaps, send_world_properties, uuid_to_wit, wit_to_uuid,
+    MAX_BLUEPRINT_FILE_BYTES, PluginState, build_blueprint_manifest_packets,
+    compute_player_restrictions, find_world_by_dimension, player_has_axiom_perm,
+    resolve_block_state_any, save_world_annotations_bytes, send_blueprint_manifest, send_payload,
+    send_restrictions, send_server_heightmaps, send_world_properties, uuid_to_wit, wit_to_uuid,
 };
 use crate::protocol::{
     API_VERSION, BlockPos, BufReader, BufWriter, MAX_S2C_CHUNK_RESPONSE_BYTES,
-    MAX_S2C_ENTITY_RESPONSE_BYTES, PACKET_ID_BLOCK_CHANGED_ACK, PACKET_ID_CHUNKS_BIOMES, c2s,
+    MAX_S2C_ENTITY_RESPONSE_BYTES, PACKET_ID_BLOCK_CHANGED_ACK, PACKET_ID_CHUNKS_BIOMES, Uuid, c2s,
     is_supported_protocol_version,
     nbt::{
         NbtCompound, NbtTag, read_unnamed_compound, sanitize_entity_nbt, write_unnamed_compound,
@@ -49,6 +50,95 @@ use crate::protocol::{
     palette::{BLOCK_SECTION_SIZE, PalettedSection, block_section_index},
     s2c,
 };
+
+fn flags_neighbor_place() -> BlockFlags {
+    BlockFlags::NOTIFY_NEIGHBORS | BlockFlags::NOTIFY_LISTENERS | BlockFlags::SKIP_DROPS
+}
+
+fn flags_silent_place() -> BlockFlags {
+    BlockFlags::NOTIFY_LISTENERS
+        | BlockFlags::FORCE_STATE
+        | BlockFlags::SKIP_DROPS
+        | BlockFlags::MOVED
+}
+
+#[inline]
+const fn wit_pos(p: BlockPos) -> WitBlockPos {
+    WitBlockPos {
+        x: p.x,
+        y: p.y,
+        z: p.z,
+    }
+}
+
+#[inline]
+fn is_pose_finite(x: f64, y: f64, z: f64, yaw: f32, pitch: f32) -> bool {
+    x.is_finite() && y.is_finite() && z.is_finite() && yaw.is_finite() && pitch.is_finite()
+}
+
+fn lock_state(state: &Arc<Mutex<PluginState>>) -> std::sync::MutexGuard<'_, PluginState> {
+    state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn is_world_allowed(state: &Arc<Mutex<PluginState>>, world: &World) -> bool {
+    lock_state(state).config.is_world_allowed(&world.get_name())
+}
+
+fn resolve_allowed_world(
+    state: &Arc<Mutex<PluginState>>,
+    server: &Server,
+    player: &Player,
+    dimension: &str,
+) -> Option<World> {
+    let world = find_world_by_dimension(player, server.get_all_worlds(), dimension)?;
+    is_world_allowed(state, &world).then_some(world)
+}
+
+fn is_entity_editable(state: &Arc<Mutex<PluginState>>, et: EntityType) -> bool {
+    et != EntityType::Player
+        && lock_state(state)
+            .config
+            .is_entity_allowed(entity_type_key(et))
+}
+
+fn active_session_uuids(state: &Arc<Mutex<PluginState>>) -> HashSet<Uuid> {
+    lock_state(state)
+        .sessions
+        .iter()
+        .filter_map(|(id, s)| s.active.then_some(*id))
+        .collect()
+}
+
+/// Per-packet cache for `disallowed_blocks` so bulk block loops avoid per-block mutex locks and
+/// repeated WIT `block_state_to_info` calls.
+struct DisallowedBlockCache {
+    enabled: bool,
+    cache: HashMap<u16, bool>,
+}
+
+impl DisallowedBlockCache {
+    fn new(state: &Arc<Mutex<PluginState>>) -> Self {
+        let enabled = !lock_state(state).config.raw.disallowed_blocks.is_empty();
+        Self {
+            enabled,
+            cache: HashMap::new(),
+        }
+    }
+
+    /// Returns whether `state_id` is blocked by `disallowed_blocks`.
+    ///
+    /// Time complexity: O(1) when `disallowed_blocks` is empty or `state_id` is cached.
+    fn is_disallowed(&mut self, state: &Arc<Mutex<PluginState>>, state_id: u16) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        *self.cache.entry(state_id).or_insert_with(|| {
+            let st = lock_state(state);
+            block_state_to_info(state_id)
+                .is_some_and(|info| st.config.is_block_disallowed(&info.name))
+        })
+    }
+}
 
 async fn kick_java(player: &Player, reason: &str) {
     if let Some(java) = player.as_java() {
@@ -86,22 +176,16 @@ async fn handle_tunnel(
     fragment: &[u8],
 ) {
     let player_uuid = wit_to_uuid(player.get_id());
-    let (active, max_size, result) = {
-        let mut st = state.lock().unwrap();
-        let max_size = st.config.raw.maximum_tunnel_packet_size.max(1024) as usize;
-        let rate_limit = st.config.effective_rate_limit();
-        let session = st
-            .sessions
-            .entry(player_uuid)
-            .or_insert_with(|| PlayerSession::new(rate_limit));
-        if !session.active {
-            (false, max_size, Ok(None))
-        } else {
-            let res = session.tunnel.push_fragment(fragment, max_size);
-            (true, max_size, res)
+    let (active, result) = {
+        let mut st = lock_state(state);
+        let max_size = st.config.effective_max_tunnel_packet_size() as usize;
+        match st.sessions.get_mut(&player_uuid) {
+            Some(session) if session.active => {
+                (true, session.tunnel.push_fragment(fragment, max_size))
+            }
+            _ => (false, Ok(None)),
         }
     };
-    let _ = max_size;
 
     if !active {
         return;
@@ -137,10 +221,10 @@ async fn dispatch_channel(
     }
 
     let player_uuid = wit_to_uuid(player.get_id());
-    let is_active = {
-        let st = state.lock().unwrap();
-        st.sessions.get(&player_uuid).is_some_and(|s| s.active)
-    };
+    let is_active = lock_state(state)
+        .sessions
+        .get(&player_uuid)
+        .is_some_and(|s| s.active);
     if !is_active {
         return;
     }
@@ -196,6 +280,27 @@ async fn dispatch_channel(
     }
 }
 
+async fn reject_handshake(
+    state: &Arc<Mutex<PluginState>>,
+    player: &Player,
+    player_uuid: Uuid,
+    action: MismatchAction,
+    msg: &str,
+) {
+    if let Some(session) = lock_state(state).sessions.get_mut(&player_uuid) {
+        session.handshake_rejected = true;
+    }
+    send_payload(player, s2c::GOODBYE, encode_s2c_goodbye(msg)).await;
+    match action {
+        MismatchAction::Kick => kick_java(player, msg).await,
+        MismatchAction::Warn => {
+            player
+                .send_system_message(TextComponent::text(msg).color_named(NamedColor::Red), false);
+        }
+        MismatchAction::Ignore => {}
+    }
+}
+
 async fn handle_hello(state: &Arc<Mutex<PluginState>>, player: &Player, data: &[u8]) {
     let mut reader = BufReader::new(data);
     let Ok(hello) = C2sHello::read(&mut reader) else {
@@ -210,7 +315,7 @@ async fn handle_hello(state: &Arc<Mutex<PluginState>>, player: &Player, data: &[
 
     let player_uuid = wit_to_uuid(player.get_id());
     let (expected_handshake, unsupported_action, incompatible_action) = {
-        let mut st = state.lock().unwrap();
+        let mut st = lock_state(state);
         let expected = st
             .sessions
             .get_mut(&player_uuid)
@@ -223,27 +328,11 @@ async fn handle_hello(state: &Arc<Mutex<PluginState>>, player: &Player, data: &[
     };
 
     if hello.api_version != API_VERSION {
-        {
-            let mut st = state.lock().unwrap();
-            if let Some(session) = st.sessions.get_mut(&player_uuid) {
-                session.handshake_rejected = true;
-            }
-        }
         let msg = format!(
             "Unsupported Axiom API version: client sent {}, server requires {API_VERSION}",
             hello.api_version
         );
-        send_payload(player, s2c::GOODBYE, encode_s2c_goodbye(&msg)).await;
-        match unsupported_action {
-            MismatchAction::Kick => kick_java(player, &msg).await,
-            MismatchAction::Warn => {
-                player.send_system_message(
-                    TextComponent::text(&msg).color_named(NamedColor::Red),
-                    false,
-                );
-            }
-            MismatchAction::Ignore => {}
-        }
+        reject_handshake(state, player, player_uuid, unsupported_action, &msg).await;
         return;
     }
 
@@ -268,52 +357,25 @@ async fn handle_hello(state: &Arc<Mutex<PluginState>>, player: &Player, data: &[
     }
 
     if !is_supported_protocol_version(hello.protocol_version) {
-        {
-            let mut st = state.lock().unwrap();
-            if let Some(session) = st.sessions.get_mut(&player_uuid) {
-                session.handshake_rejected = true;
-            }
-        }
         let msg = format!(
             "Incompatible Minecraft protocol version: client {}, server supports 778-779 (MC 26.4-26.4.1)",
             hello.protocol_version
         );
-        send_payload(player, s2c::GOODBYE, encode_s2c_goodbye(&msg)).await;
-        match incompatible_action {
-            MismatchAction::Kick => kick_java(player, &msg).await,
-            MismatchAction::Warn => {
-                player.send_system_message(
-                    TextComponent::text(&msg).color_named(NamedColor::Red),
-                    false,
-                );
-            }
-            MismatchAction::Ignore => {}
-        }
+        reject_handshake(state, player, player_uuid, incompatible_action, &msg).await;
         return;
     }
 
-    // Activate Axiom for this player
-    let (
-        enable_payload,
-        rate_limit,
-        infinite_reach,
-        world_props_enabled,
-        annotations_enabled,
-        blueprints_enabled,
-        heightmaps_enabled,
-        data_folder,
-        max_nbt_bytes,
-    ) = {
-        let mut st = state.lock().unwrap();
+    // Activate Axiom for this player (only if the session still exists — guards against disconnect during `.await`).
+    let activation = {
+        let mut st = lock_state(state);
         let rate_limit = st.config.effective_rate_limit();
-        let split = st.config.raw.tunnel_split_size;
-        let max_pkt = st.config.raw.maximum_tunnel_packet_size;
+        let split = st.config.effective_tunnel_split_size();
+        let max_pkt = st.config.effective_max_tunnel_packet_size();
         let channels = st.supported_serverbound_channels();
         let enable_payload = encode_s2c_enable(split, max_pkt, &channels);
-        let session = st
-            .sessions
-            .entry(player_uuid)
-            .or_insert_with(|| PlayerSession::new(rate_limit));
+        let Some(session) = st.sessions.get_mut(&player_uuid) else {
+            return;
+        };
         session.active = true;
         session.sent_no_permission_goodbye = false;
         session.tunnel.reset();
@@ -331,6 +393,17 @@ async fn handle_hello(state: &Arc<Mutex<PluginState>>, player: &Player, data: &[
             st.config.nbt_accounter_limit(),
         )
     };
+    let (
+        enable_payload,
+        rate_limit,
+        infinite_reach,
+        world_props_enabled,
+        annotations_enabled,
+        blueprints_enabled,
+        heightmaps_enabled,
+        data_folder,
+        max_nbt_bytes,
+    ) = activation;
 
     tracing::info!("Axiom enabled for player {}", player.get_name());
     send_payload(player, s2c::ENABLE, enable_payload).await;
@@ -341,24 +414,20 @@ async fn handle_hello(state: &Arc<Mutex<PluginState>>, player: &Player, data: &[
     )
     .await;
 
-    let restrictions = compute_player_restrictions(player, infinite_reach);
+    let restrictions = compute_player_restrictions(player, infinite_reach).await;
     send_restrictions(player, &restrictions).await;
-    {
-        let mut st = state.lock().unwrap();
-        if let Some(session) = st.sessions.get_mut(&player_uuid) {
-            session.last_restrictions = Some(restrictions);
-        }
+    if let Some(session) = lock_state(state).sessions.get_mut(&player_uuid) {
+        session.last_restrictions = Some(restrictions);
     }
 
     let world = player.get_world();
-    send_world_properties(player, &world, world_props_enabled).await;
+    let world_allowed = is_world_allowed(state, &world);
+    send_world_properties(player, &world, world_props_enabled && world_allowed).await;
 
-    if annotations_enabled {
-        let sync_bytes = {
-            let mut st = state.lock().unwrap();
-            st.get_or_load_annotations(&world.get_name())
-                .encode_full_sync()
-        };
+    if annotations_enabled && world_allowed {
+        let sync_bytes = lock_state(state)
+            .get_or_load_annotations(&world.get_name())
+            .encode_full_sync();
         send_payload(player, s2c::ANNOTATION_UPDATE, sync_bytes).await;
     }
 
@@ -422,31 +491,16 @@ async fn handle_teleport(
     reader: &mut BufReader<'_>,
 ) -> Result<(), String> {
     let pkt = C2sTeleport::read(reader).map_err(|e| e.to_string())?;
-    if !player_has_axiom_perm(player, AxiomPermission::PlayerTeleport).await {
-        return Ok(());
-    }
-    if !(pkt.x.is_finite()
-        && pkt.y.is_finite()
-        && pkt.z.is_finite()
-        && pkt.yaw.is_finite()
-        && pkt.pitch.is_finite())
+    if !player_has_axiom_perm(player, AxiomPermission::PlayerTeleport).await
+        || !is_pose_finite(pkt.x, pkt.y, pkt.z, pkt.yaw, pkt.pitch)
     {
         return Ok(());
     }
-    let worlds = server.get_all_worlds();
-    let Some(target_world) = find_world_by_dimension(player, worlds, &pkt.dimension) else {
+    let Some(target_world) = resolve_allowed_world(state, server, player, &pkt.dimension) else {
         return Ok(());
     };
-    let allowed = {
-        let st = state.lock().unwrap();
-        st.config.is_world_allowed(&target_world.get_name())
-    };
-    if !allowed {
-        return Ok(());
-    }
 
-    let cur_world = player.get_world();
-    if cur_world.get_name() == target_world.get_name() {
+    if player.get_world().get_name() == target_world.get_name() {
         player
             .teleport(
                 (pkt.x, pkt.y, pkt.z),
@@ -478,17 +532,9 @@ async fn handle_set_world_time(
     if !player_has_axiom_perm(player, AxiomPermission::WorldTime).await {
         return Ok(());
     }
-    let worlds = server.get_all_worlds();
-    let Some(world) = find_world_by_dimension(player, worlds, &pkt.dimension) else {
+    let Some(world) = resolve_allowed_world(state, server, player, &pkt.dimension) else {
         return Ok(());
     };
-    let allowed = {
-        let st = state.lock().unwrap();
-        st.config.is_world_allowed(&world.get_name())
-    };
-    if !allowed {
-        return Ok(());
-    }
     if let Some(time) = pkt.time {
         let normalized = time.rem_euclid(24_000) as u64;
         world.set_time_of_day(normalized);
@@ -509,8 +555,7 @@ async fn handle_set_no_physical_trigger(
         return Ok(());
     }
     let player_uuid = wit_to_uuid(player.get_id());
-    let mut st = state.lock().unwrap();
-    if let Some(session) = st.sessions.get_mut(&player_uuid) {
+    if let Some(session) = lock_state(state).sessions.get_mut(&player_uuid) {
         session.no_physical_trigger = pkt.enabled;
     }
     Ok(())
@@ -522,13 +567,11 @@ async fn handle_set_world_property(
     reader: &mut BufReader<'_>,
 ) -> Result<(), String> {
     let pkt = C2sSetWorldProperty::read(reader).map_err(|e| e.to_string())?;
-    if !player_has_axiom_perm(player, AxiomPermission::WorldProperty).await {
-        return Ok(());
-    }
+    let has_perm = player_has_axiom_perm(player, AxiomPermission::WorldProperty).await;
 
     let world = player.get_world();
-    let allowed = {
-        let st = state.lock().unwrap();
+    let allowed = has_perm && {
+        let st = lock_state(state);
         st.config.raw.world_properties && st.config.is_world_allowed(&world.get_name())
     };
 
@@ -581,10 +624,7 @@ async fn handle_set_block(
     player: &Player,
     reader: &mut BufReader<'_>,
 ) -> Result<(), String> {
-    let collection_limit = {
-        let st = state.lock().unwrap();
-        st.config.collection_read_limit()
-    };
+    let collection_limit = lock_state(state).config.collection_read_limit();
     let pkt = C2sSetBlock::read(reader, collection_limit).map_err(|e| e.to_string())?;
 
     if !player_has_axiom_perm(player, AxiomPermission::BuildPlace).await {
@@ -593,7 +633,7 @@ async fn handle_set_block(
 
     let world = player.get_world();
     let (world_allowed, log_large, max_block_state_id) = {
-        let st = state.lock().unwrap();
+        let st = lock_state(state);
         (
             st.config.is_world_allowed(&world.get_name()),
             st.config.raw.log_large_block_buffer_changes,
@@ -623,7 +663,10 @@ async fn handle_set_block(
 
     let min_y = world.get_min_y();
     let max_y = world.get_max_y();
-    let prevent_set: HashSet<BlockPos> = pkt.prevent_updates_at.into_iter().collect();
+    let prevent_set: Option<HashSet<BlockPos>> = (pkt.update_neighbors
+        && !pkt.prevent_updates_at.is_empty())
+    .then(|| pkt.prevent_updates_at.into_iter().collect());
+    let mut disallowed = DisallowedBlockCache::new(state);
 
     for (pos, state_id_u32) in pkt.blocks {
         if pos.y < min_y || pos.y >= max_y || (state_id_u32 as usize) >= max_block_state_id {
@@ -632,37 +675,18 @@ async fn handle_set_block(
         let Ok(state_id) = u16::try_from(state_id_u32) else {
             continue;
         };
-        if is_state_disallowed(state, state_id) {
+        if disallowed.is_disallowed(state, state_id) {
             continue;
         }
 
-        let wit_pos = WitBlockPos {
-            x: pos.x,
-            y: pos.y,
-            z: pos.z,
-        };
-        let do_neighbors = pkt.update_neighbors && !prevent_set.contains(&pos);
-        if do_neighbors {
-            let flags = BlockFlags::NOTIFY_NEIGHBORS
-                | BlockFlags::NOTIFY_LISTENERS
-                | BlockFlags::SKIP_DROPS;
-            world.set_block_state(wit_pos, state_id, flags).await;
-        } else if let Some(chunk) = world.get_chunk(pos.x >> 4, pos.z >> 4) {
-            chunk.set_block_state(
-                WitBlockPos {
-                    x: pos.x & 15,
-                    y: pos.y,
-                    z: pos.z & 15,
-                },
-                state_id,
-            );
+        let do_neighbors =
+            pkt.update_neighbors && !prevent_set.as_ref().is_some_and(|s| s.contains(&pos));
+        let flags = if do_neighbors {
+            flags_neighbor_place()
         } else {
-            let flags = BlockFlags::NOTIFY_LISTENERS
-                | BlockFlags::FORCE_STATE
-                | BlockFlags::SKIP_DROPS
-                | BlockFlags::MOVED;
-            world.set_block_state(wit_pos, state_id, flags).await;
-        }
+            flags_silent_place()
+        };
+        world.set_block_state(wit_pos(pos), state_id, flags).await;
     }
 
     Ok(())
@@ -675,7 +699,7 @@ async fn handle_set_buffer(
     reader: &mut BufReader<'_>,
 ) -> Result<(), String> {
     let (max_block_state_id, max_nbt_bytes) = {
-        let st = state.lock().unwrap();
+        let st = lock_state(state);
         (st.max_block_state_id, st.config.nbt_accounter_limit())
     };
     let pkt = C2sSetBuffer::read(reader, max_block_state_id, max_nbt_bytes.max(1024 * 1024))
@@ -697,16 +721,17 @@ async fn handle_set_buffer(
     };
 
     let (world_allowed, rate_ok, void_air_id, relight, max_load_dist, log_large) = {
-        let mut st = state.lock().unwrap();
+        let mut st = lock_state(state);
         let world_allowed = st.config.is_world_allowed(&world.get_name());
         let void_air_id = st.void_air_state_id;
         let relight = st.config.raw.relight_buffer_edits;
         let max_load_dist = st.config.raw.max_chunk_load_distance;
         let log_large = st.config.raw.log_large_block_buffer_changes;
-        let rate_ok = st
-            .sessions
-            .get_mut(&player_uuid)
-            .is_some_and(|s| s.rate_limiter.try_consume(section_count));
+        let rate_ok = world_allowed
+            && st
+                .sessions
+                .get_mut(&player_uuid)
+                .is_some_and(|s| s.rate_limiter.try_consume(section_count));
         (
             world_allowed,
             rate_ok,
@@ -737,6 +762,7 @@ async fn handle_set_buffer(
                     sections.len()
                 );
             }
+            let mut disallowed = DisallowedBlockCache::new(state);
             for sec in sections {
                 let base_x = sec.section_pos.x << 4;
                 let base_y = sec.section_pos.y << 4;
@@ -745,7 +771,7 @@ async fn handle_set_buffer(
                     continue;
                 }
 
-                let chunk = match get_or_load_chunk(
+                let Some(chunk) = get_or_load_chunk(
                     &world,
                     sec.section_pos.x,
                     sec.section_pos.z,
@@ -754,58 +780,94 @@ async fn handle_set_buffer(
                     max_load_dist,
                 )
                 .await
-                {
-                    Some(c) => c,
-                    None => continue,
+                else {
+                    continue;
                 };
 
-                if !sec.states.is_all(void_air_id) {
-                    for y in 0..16usize {
-                        let abs_y = base_y + y as i32;
-                        if abs_y < min_y || abs_y >= max_y {
-                            continue;
-                        }
-                        for z in 0..16usize {
-                            for x in 0..16usize {
-                                let idx = block_section_index(x, y, z);
-                                let state_id_u32 = sec.states.get(idx);
-                                if state_id_u32 == void_air_id
-                                    || (state_id_u32 as usize) >= max_block_state_id
-                                {
-                                    continue;
-                                }
-                                let Ok(state_id) = u16::try_from(state_id_u32) else {
-                                    continue;
-                                };
-                                if is_state_disallowed(state, state_id) {
-                                    continue;
-                                }
+                let y_lo = (min_y - base_y).clamp(0, 16) as usize;
+                let y_hi = (max_y - base_y).clamp(0, 16) as usize;
 
-                                if relight {
-                                    let flags = BlockFlags::NOTIFY_LISTENERS
-                                        | BlockFlags::FORCE_STATE
-                                        | BlockFlags::SKIP_DROPS
-                                        | BlockFlags::MOVED;
-                                    world
-                                        .set_block_state(
+                match &sec.states {
+                    PalettedSection::Single { value, .. } => {
+                        let single = *value;
+                        if single != void_air_id
+                            && (single as usize) < max_block_state_id
+                            && let Ok(state_id) = u16::try_from(single)
+                            && !disallowed.is_disallowed(state, state_id)
+                        {
+                            for y in y_lo..y_hi {
+                                if !relight && !chunk.is_loaded() {
+                                    break;
+                                }
+                                let abs_y = base_y + y as i32;
+                                for z in 0..16i32 {
+                                    for x in 0..16i32 {
+                                        if relight {
+                                            world
+                                                .set_block_state(
+                                                    WitBlockPos {
+                                                        x: base_x + x,
+                                                        y: abs_y,
+                                                        z: base_z + z,
+                                                    },
+                                                    state_id,
+                                                    flags_silent_place(),
+                                                )
+                                                .await;
+                                        } else {
+                                            chunk.set_block_state(
+                                                WitBlockPos { x, y: abs_y, z },
+                                                state_id,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    PalettedSection::Dense(dense) => {
+                        for y in y_lo..y_hi {
+                            if !relight && !chunk.is_loaded() {
+                                break;
+                            }
+                            let abs_y = base_y + y as i32;
+                            for z in 0..16usize {
+                                for x in 0..16usize {
+                                    let state_id_u32 = dense[block_section_index(x, y, z)];
+                                    if state_id_u32 == void_air_id
+                                        || (state_id_u32 as usize) >= max_block_state_id
+                                    {
+                                        continue;
+                                    }
+                                    let Ok(state_id) = u16::try_from(state_id_u32) else {
+                                        continue;
+                                    };
+                                    if disallowed.is_disallowed(state, state_id) {
+                                        continue;
+                                    }
+
+                                    if relight {
+                                        world
+                                            .set_block_state(
+                                                WitBlockPos {
+                                                    x: base_x + x as i32,
+                                                    y: abs_y,
+                                                    z: base_z + z as i32,
+                                                },
+                                                state_id,
+                                                flags_silent_place(),
+                                            )
+                                            .await;
+                                    } else {
+                                        chunk.set_block_state(
                                             WitBlockPos {
-                                                x: base_x + x as i32,
+                                                x: x as i32,
                                                 y: abs_y,
-                                                z: base_z + z as i32,
+                                                z: z as i32,
                                             },
                                             state_id,
-                                            flags,
-                                        )
-                                        .await;
-                                } else {
-                                    chunk.set_block_state(
-                                        WitBlockPos {
-                                            x: x as i32,
-                                            y: abs_y,
-                                            z: z as i32,
-                                        },
-                                        state_id,
-                                    );
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -829,6 +891,9 @@ async fn handle_set_buffer(
                             y: abs_y,
                             z: abs_z,
                         });
+                        if disallowed.is_disallowed(state, state_id) {
+                            continue;
+                        }
                         let Some(info) = block_state_to_info(state_id) else {
                             continue;
                         };
@@ -859,7 +924,7 @@ async fn handle_set_buffer(
         }
         BufferPayload::Biomes {
             palette,
-            default_value: _,
+            default_value,
             sections,
         } => {
             if log_large && sections.len() > 8 {
@@ -877,11 +942,13 @@ async fn handle_set_buffer(
             let mut touched_chunks: HashSet<(i32, i32)> = HashSet::new();
 
             for sec in sections {
+                let base_x = sec.section_pos.x << 4;
                 let base_y = sec.section_pos.y << 4;
+                let base_z = sec.section_pos.z << 4;
                 if base_y + 15 < min_y || base_y >= max_y {
                     continue;
                 }
-                let Some(chunk) = get_or_load_chunk(
+                if get_or_load_chunk(
                     &world,
                     sec.section_pos.x,
                     sec.section_pos.z,
@@ -890,11 +957,14 @@ async fn handle_set_buffer(
                     max_load_dist,
                 )
                 .await
-                else {
+                .is_none()
+                {
                     continue;
-                };
+                }
 
-                let mut modified = false;
+                // Pumpkin stores biomes at 4x4x4 resolution; collapse to 64 cells per section
+                // and write through `World::set_biome` (which never traps on concurrent unload).
+                let mut cells = [0u8; 64];
                 for z in 0..16usize {
                     for y in 0..16usize {
                         let abs_y = base_y + y as i32;
@@ -903,15 +973,32 @@ async fn handle_set_buffer(
                         }
                         for x in 0..16usize {
                             let val = sec.values[x + y * 16 + z * 256];
+                            if val != 0 && val != default_value {
+                                cells[((y >> 2) << 4) | ((z >> 2) << 2) | (x >> 2)] = val;
+                            }
+                        }
+                    }
+                }
+
+                let mut modified = false;
+                for cy in 0..4i32 {
+                    let abs_y = base_y + cy * 4;
+                    if abs_y < min_y || abs_y >= max_y {
+                        continue;
+                    }
+                    for cz in 0..4i32 {
+                        for cx in 0..4i32 {
+                            let val =
+                                cells[((cy as usize) << 4) | ((cz as usize) << 2) | (cx as usize)];
                             if val == 0 {
                                 continue;
                             }
                             if let Some(Some(biome)) = resolved_palette.get(usize::from(val - 1)) {
-                                chunk.set_biome(
+                                world.set_biome(
                                     WitBlockPos {
-                                        x: x as i32,
+                                        x: base_x + cx * 4,
                                         y: abs_y,
-                                        z: z as i32,
+                                        z: base_z + cz * 4,
                                     },
                                     *biome,
                                 );
@@ -934,10 +1021,11 @@ async fn handle_set_buffer(
     Ok(())
 }
 
-/// Pushes protocol-778 `CChunksBiomes` (packet ID 14) to all Java players in `world` for
+/// Pushes protocol-778/779 `CChunksBiomes` (packet ID 14) to all Java players in `world` for
 /// every chunk in `touched_chunks` so clients see biome edits immediately.
 ///
-/// Time complexity: O(c * s * 4096) in touched chunks `c` and vertical sections `s`.
+/// Time complexity: O(c * s * 64) host biome reads plus O(c * s * 4096) palette expansion in
+/// touched chunks `c` and vertical sections `s`.
 fn broadcast_chunk_biomes(world: World, touched_chunks: &HashSet<(i32, i32)>) {
     let min_y = world.get_min_y();
     let max_y = world.get_max_y();
@@ -945,27 +1033,48 @@ fn broadcast_chunk_biomes(world: World, touched_chunks: &HashSet<(i32, i32)>) {
     let mut entries: Vec<(i32, i32, Vec<PalettedSection>)> =
         Vec::with_capacity(touched_chunks.len());
 
-    for &(cx, cz) in touched_chunks {
+    'chunks: for &(cx, cz) in touched_chunks {
         let Some(chunk) = world.get_chunk(cx, cz) else {
             continue;
         };
         let mut sections = Vec::with_capacity(section_count);
         for sec_idx in 0..section_count {
             let base_y = min_y + (sec_idx as i32) * 16;
-            let mut ids = Vec::with_capacity(BLOCK_SECTION_SIZE);
-            for y in 0..16i32 {
-                for z in 0..16i32 {
-                    for x in 0..16i32 {
-                        let b = chunk.get_biome(WitBlockPos {
-                            x,
-                            y: base_y + y,
-                            z,
-                        });
-                        ids.push(u32::from(biome_to_id(b)));
+            let mut cells = [0u8; 64];
+            for cy in 0..4i32 {
+                for cz_cell in 0..4i32 {
+                    for cx_cell in 0..4i32 {
+                        let Some(raw_id) = chunk.get_biome_raw_id(WitBlockPos {
+                            x: cx_cell * 4,
+                            y: base_y + cy * 4,
+                            z: cz_cell * 4,
+                        }) else {
+                            continue 'chunks;
+                        };
+                        cells[((cy as usize) << 4)
+                            | ((cz_cell as usize) << 2)
+                            | (cx_cell as usize)] = raw_id;
                     }
                 }
             }
-            sections.push(PalettedSection::from_dense(ids));
+            let first = cells[0];
+            if cells.iter().all(|&b| b == first) {
+                sections.push(PalettedSection::filled(
+                    BLOCK_SECTION_SIZE,
+                    u32::from(first),
+                ));
+            } else {
+                let mut ids = Vec::with_capacity(BLOCK_SECTION_SIZE);
+                for y in 0..16usize {
+                    for z in 0..16usize {
+                        for x in 0..16usize {
+                            let id = cells[((y >> 2) << 4) | ((z >> 2) << 2) | (x >> 2)];
+                            ids.push(u32::from(id));
+                        }
+                    }
+                }
+                sections.push(PalettedSection::from_dense(ids));
+            }
         }
         entries.push((cx, cz, sections));
     }
@@ -989,7 +1098,7 @@ async fn handle_request_chunk_data(
     reader: &mut BufReader<'_>,
 ) -> Result<(), String> {
     let (collection_limit, max_block_state_id, max_nbt_bytes, max_load_dist) = {
-        let st = state.lock().unwrap();
+        let st = lock_state(state);
         (
             st.config.collection_read_limit(),
             st.max_block_state_id,
@@ -1001,18 +1110,12 @@ async fn handle_request_chunk_data(
 
     let can_req_chunk = player_has_axiom_perm(player, AxiomPermission::ChunkRequest).await;
     let can_req_be = player_has_axiom_perm(player, AxiomPermission::ChunkRequestBlockEntity).await;
-    if !can_req_chunk && !can_req_be {
-        send_payload(
-            player,
-            s2c::RESPONSE_CHUNK_DATA,
-            encode_s2c_empty_chunk_response(pkt.request_id),
-        )
-        .await;
-        return Ok(());
-    }
-
-    let worlds = server.get_all_worlds();
-    let Some(world) = find_world_by_dimension(player, worlds, &pkt.dimension) else {
+    let world = if can_req_chunk || can_req_be {
+        resolve_allowed_world(state, server, player, &pkt.dimension)
+    } else {
+        None
+    };
+    let Some(world) = world else {
         send_payload(
             player,
             s2c::RESPONSE_CHUNK_DATA,
@@ -1021,19 +1124,6 @@ async fn handle_request_chunk_data(
         .await;
         return Ok(());
     };
-    let world_allowed = {
-        let st = state.lock().unwrap();
-        st.config.is_world_allowed(&world.get_name())
-    };
-    if !world_allowed {
-        send_payload(
-            player,
-            s2c::RESPONSE_CHUNK_DATA,
-            encode_s2c_empty_chunk_response(pkt.request_id),
-        )
-        .await;
-        return Ok(());
-    }
 
     let min_y = world.get_min_y();
     let max_y = world.get_max_y();
@@ -1056,6 +1146,7 @@ async fn handle_request_chunk_data(
     }
 
     let mut out_sections: Vec<(BlockPos, Option<PalettedSection>)> = Vec::new();
+    let mut be_state_cache: HashMap<u16, bool> = HashMap::new();
     if can_req_chunk {
         for sec_pos in &pkt.sections {
             let base_x = sec_pos.x << 4;
@@ -1065,7 +1156,7 @@ async fn handle_request_chunk_data(
                 out_sections.push((*sec_pos, None));
                 continue;
             }
-            let Some(chunk) = get_or_load_chunk(
+            if get_or_load_chunk(
                 &world,
                 sec_pos.x,
                 sec_pos.z,
@@ -1074,10 +1165,11 @@ async fn handle_request_chunk_data(
                 max_load_dist,
             )
             .await
-            else {
+            .is_none()
+            {
                 out_sections.push((*sec_pos, None));
                 continue;
-            };
+            }
 
             let mut entries = Vec::with_capacity(BLOCK_SECTION_SIZE);
             let mut any_non_air = false;
@@ -1085,21 +1177,25 @@ async fn handle_request_chunk_data(
                 let abs_y = base_y + y;
                 for z in 0..16i32 {
                     for x in 0..16i32 {
-                        let id = chunk.get_block_state_id(WitBlockPos { x, y: abs_y, z });
+                        let abs_pos = BlockPos::new(base_x + x, abs_y, base_z + z);
+                        // Read through `World` rather than `ChunkHandle` so concurrent unload cannot trap.
+                        let id = world.get_block_state_id(wit_pos(abs_pos));
+                        entries.push(u32::from(id));
                         if id != 0 {
                             any_non_air = true;
-                        }
-                        entries.push(u32::from(id));
-
-                        if pkt.send_block_entities_in_chunks && can_req_be {
-                            let abs_pos = BlockPos::new(base_x + x, abs_y, base_z + z);
-                            if chunk
-                                .get_block_entity(WitBlockPos { x, y: abs_y, z })
-                                .is_some()
-                                && seen_bes.insert(abs_pos)
-                                && let Some(be) = read_compressed_be(&world, abs_pos, max_nbt_bytes)
-                            {
-                                out_bes.push((abs_pos, be));
+                            if pkt.send_block_entities_in_chunks && can_req_be {
+                                let is_be = *be_state_cache.entry(id).or_insert_with(|| {
+                                    block_state_to_info(id).is_some_and(|info| {
+                                        block_entity_id_for_block(&info.name).is_some()
+                                    })
+                                });
+                                if is_be
+                                    && seen_bes.insert(abs_pos)
+                                    && let Some(be) =
+                                        read_compressed_be(&world, abs_pos, max_nbt_bytes)
+                                {
+                                    out_bes.push((abs_pos, be));
+                                }
                             }
                         }
                     }
@@ -1132,11 +1228,7 @@ fn read_compressed_be(
     pos: BlockPos,
     max_nbt_bytes: usize,
 ) -> Option<CompressedBlockEntity> {
-    let raw_nbt = world.get_block_entity_nbt(WitBlockPos {
-        x: pos.x,
-        y: pos.y,
-        z: pos.z,
-    })?;
+    let raw_nbt = world.get_block_entity_nbt(wit_pos(pos))?;
     let mut r = BufReader::new(&raw_nbt);
     let mut compound = read_unnamed_compound(&mut r, max_nbt_bytes).ok()??;
     compound.remove("x");
@@ -1152,25 +1244,14 @@ async fn handle_tick_blocks(
     player: &Player,
     reader: &mut BufReader<'_>,
 ) -> Result<(), String> {
-    let collection_limit = {
-        let st = state.lock().unwrap();
-        st.config.collection_read_limit()
-    };
+    let collection_limit = lock_state(state).config.collection_read_limit();
     let pkt = C2sTickBlocks::read(reader, collection_limit).map_err(|e| e.to_string())?;
     if !player_has_axiom_perm(player, AxiomPermission::BuildDangerousTick).await {
         return Ok(());
     }
-    let worlds = server.get_all_worlds();
-    let Some(world) = find_world_by_dimension(player, worlds, &pkt.dimension) else {
+    let Some(world) = resolve_allowed_world(state, server, player, &pkt.dimension) else {
         return Ok(());
     };
-    let allowed = {
-        let st = state.lock().unwrap();
-        st.config.is_world_allowed(&world.get_name())
-    };
-    if !allowed {
-        return Ok(());
-    }
 
     // Pumpkin WIT does not expose direct fluid/scheduled tick methods; re-setting with
     // NOTIFY_NEIGHBORS | FORCE_STATE triggers Pumpkin's neighbour shape & update callbacks.
@@ -1181,10 +1262,15 @@ async fn handle_tick_blocks(
 
     match pkt.selection {
         TickBlocksSelection::PositionSet(chunks) => {
-            for (sec_pos, masks) in chunks {
-                let cx = sec_pos.x * 16;
-                let cy = sec_pos.y * 16;
-                let cz = sec_pos.z * 16;
+            const MAX_TICK_BLOCKS: usize = 262_144;
+            let mut ticked = 0usize;
+            'sections: for (sec_pos, masks) in chunks {
+                if world.get_chunk(sec_pos.x, sec_pos.z).is_none() {
+                    continue;
+                }
+                let cx = sec_pos.x << 4;
+                let cy = sec_pos.y << 4;
+                let cz = sec_pos.z << 4;
                 let mut idx = 0usize;
                 for z in 0..16i32 {
                     for y in 0..16i32 {
@@ -1199,6 +1285,10 @@ async fn handle_tick_blocks(
                         }
                         for x in 0..16i32 {
                             if (mask & (1u16 << x)) != 0 {
+                                if ticked >= MAX_TICK_BLOCKS {
+                                    break 'sections;
+                                }
+                                ticked += 1;
                                 let pos = WitBlockPos {
                                     x: cx + x,
                                     y: abs_y,
@@ -1216,12 +1306,15 @@ async fn handle_tick_blocks(
             let x0 = min.x.min(max.x);
             let x1 = min.x.max(max.x);
             let y0 = min.y.min(max.y).max(min_y);
-            let y1 = min.y.max(max.y).min(max_y - 1);
+            let y1 = min.y.max(max.y).min(max_y.saturating_sub(1));
             let z0 = min.z.min(max.z);
             let z1 = min.z.max(max.z);
-            let volume = (i64::from(x1 - x0) + 1)
-                .saturating_mul(i64::from(y1 - y0) + 1)
-                .saturating_mul(i64::from(z1 - z0) + 1);
+            if x0 > x1 || y0 > y1 || z0 > z1 {
+                return Ok(());
+            }
+            let volume = (i64::from(x1) - i64::from(x0) + 1)
+                .saturating_mul(i64::from(y1) - i64::from(y0) + 1)
+                .saturating_mul(i64::from(z1) - i64::from(z0) + 1);
             if volume > 262_144 {
                 return Ok(());
             }
@@ -1245,47 +1338,22 @@ async fn handle_request_entity_data(
     player: &Player,
     reader: &mut BufReader<'_>,
 ) -> Result<(), String> {
-    let collection_limit = {
-        let st = state.lock().unwrap();
-        st.config.collection_read_limit()
-    };
+    let collection_limit = lock_state(state).config.collection_read_limit();
     let pkt = C2sRequestEntityData::read(reader, collection_limit).map_err(|e| e.to_string())?;
 
-    if !player_has_axiom_perm(player, AxiomPermission::EntityRequestData).await {
-        for raw in encode_s2c_entity_responses(pkt.request_id, &[], MAX_S2C_ENTITY_RESPONSE_BYTES) {
-            send_payload(player, s2c::RESPONSE_ENTITY_DATA, raw).await;
-        }
-        return Ok(());
-    }
-
-    let world = player.get_world();
-    let world_allowed = {
-        let st = state.lock().unwrap();
-        st.config.is_world_allowed(&world.get_name())
-    };
-    if !world_allowed {
-        for raw in encode_s2c_entity_responses(pkt.request_id, &[], MAX_S2C_ENTITY_RESPONSE_BYTES) {
-            send_payload(player, s2c::RESPONSE_ENTITY_DATA, raw).await;
-        }
-        return Ok(());
-    }
     let mut results = Vec::new();
-    for uuid in pkt.uuids {
-        let Some(entity) = world.get_entity_by_uuid(uuid_to_wit(uuid)) else {
-            continue;
-        };
-        if entity.get_type() == EntityType::Player {
-            continue;
+    if player_has_axiom_perm(player, AxiomPermission::EntityRequestData).await {
+        let world = player.get_world();
+        if is_world_allowed(state, &world) {
+            for uuid in pkt.uuids {
+                let Some(entity) = world.get_entity_by_uuid(uuid_to_wit(uuid)) else {
+                    continue;
+                };
+                if is_entity_editable(state, entity.get_type()) {
+                    results.push((uuid, synthesize_entity_nbt(&entity)));
+                }
+            }
         }
-        let type_id = entity_type_to_id(entity.get_type());
-        let allowed = {
-            let st = state.lock().unwrap();
-            st.config.is_entity_allowed(&type_id)
-        };
-        if !allowed {
-            continue;
-        }
-        results.push((uuid, synthesize_entity_nbt(&entity)));
     }
 
     for raw in encode_s2c_entity_responses(pkt.request_id, &results, MAX_S2C_ENTITY_RESPONSE_BYTES)
@@ -1301,7 +1369,7 @@ async fn handle_spawn_entity(
     reader: &mut BufReader<'_>,
 ) -> Result<(), String> {
     let (collection_limit, max_nbt_bytes, disable_sanitization) = {
-        let st = state.lock().unwrap();
+        let st = lock_state(state);
         (
             st.config.collection_read_limit(),
             st.config.nbt_accounter_limit(),
@@ -1315,21 +1383,12 @@ async fn handle_spawn_entity(
     }
 
     let world = player.get_world();
-    let world_allowed = {
-        let st = state.lock().unwrap();
-        st.config.is_world_allowed(&world.get_name())
-    };
-    if !world_allowed {
+    if !is_world_allowed(state, &world) {
         return Ok(());
     }
 
     for entry in pkt.entries {
-        if !(entry.x.is_finite()
-            && entry.y.is_finite()
-            && entry.z.is_finite()
-            && entry.yaw.is_finite()
-            && entry.pitch.is_finite())
-        {
+        if !is_pose_finite(entry.x, entry.y, entry.z, entry.yaw, entry.pitch) {
             continue;
         }
         let mut tag = entry.tag.unwrap_or_default();
@@ -1337,29 +1396,19 @@ async fn handle_spawn_entity(
             sanitize_entity_nbt(&mut tag);
         }
 
-        let entity_type = if let Some(id_str) = tag.get_str("id") {
-            parse_entity_type(id_str)
-        } else if let Some(copy_uuid) = entry.copy_from {
-            world
-                .get_entity_by_uuid(uuid_to_wit(copy_uuid))
-                .map(|e| e.get_type())
-        } else {
-            None
-        };
+        let copy_source = entry
+            .copy_from
+            .and_then(|u| world.get_entity_by_uuid(uuid_to_wit(u)))
+            .filter(|e| is_entity_editable(state, e.get_type()));
+        let entity_type = tag
+            .get_str("id")
+            .and_then(parse_entity_type)
+            .or_else(|| copy_source.as_ref().map(|e| e.get_type()));
 
         let Some(entity_type) = entity_type else {
             continue;
         };
-        if entity_type == EntityType::Player {
-            continue;
-        }
-
-        let type_id = entity_type_to_id(entity_type);
-        let allowed = {
-            let st = state.lock().unwrap();
-            st.config.is_entity_allowed(&type_id)
-        };
-        if !allowed {
+        if !is_entity_editable(state, entity_type) {
             continue;
         }
 
@@ -1373,15 +1422,13 @@ async fn handle_spawn_entity(
             )
             .await
         {
-            if let Some(copy_uuid) = entry.copy_from
-                && let Some(source) = world.get_entity_by_uuid(uuid_to_wit(copy_uuid))
-            {
+            if let Some(source) = copy_source {
                 let mut merged = synthesize_entity_nbt(&source);
                 crate::protocol::nbt::merge_axiom_nbt(&mut merged, &tag);
                 apply_nbt_to_entity(&spawned, &merged);
-                continue;
+            } else {
+                apply_nbt_to_entity(&spawned, &tag);
             }
-            apply_nbt_to_entity(&spawned, &tag);
         }
     }
     Ok(())
@@ -1393,7 +1440,7 @@ async fn handle_manipulate_entity(
     reader: &mut BufReader<'_>,
 ) -> Result<(), String> {
     let (collection_limit, max_nbt_bytes, disable_sanitization) = {
-        let st = state.lock().unwrap();
+        let st = lock_state(state);
         (
             st.config.collection_read_limit(),
             st.config.nbt_accounter_limit(),
@@ -1407,11 +1454,7 @@ async fn handle_manipulate_entity(
     }
 
     let world = player.get_world();
-    let world_allowed = {
-        let st = state.lock().unwrap();
-        st.config.is_world_allowed(&world.get_name())
-    };
-    if !world_allowed {
+    if !is_world_allowed(state, &world) {
         return Ok(());
     }
 
@@ -1419,25 +1462,12 @@ async fn handle_manipulate_entity(
         let Some(entity) = world.get_entity_by_uuid(uuid_to_wit(entry.uuid)) else {
             continue;
         };
-        if entity.get_type() == EntityType::Player {
-            continue;
-        }
-        let type_id = entity_type_to_id(entity.get_type());
-        let allowed = {
-            let st = state.lock().unwrap();
-            st.config.is_entity_allowed(&type_id)
-        };
-        if !allowed {
+        if !is_entity_editable(state, entity.get_type()) {
             continue;
         }
 
         if let Some(upd) = entry.position_update {
-            if !(upd.x.is_finite()
-                && upd.y.is_finite()
-                && upd.z.is_finite()
-                && upd.yaw.is_finite()
-                && upd.pitch.is_finite())
-            {
+            if !is_pose_finite(upd.x, upd.y, upd.z, upd.yaw, upd.pitch) {
                 continue;
             }
             let (cur_x, cur_y, cur_z) = entity.get_position();
@@ -1469,12 +1499,7 @@ async fn handle_manipulate_entity(
             } else {
                 upd.pitch
             };
-            if new_x.is_finite()
-                && new_y.is_finite()
-                && new_z.is_finite()
-                && new_yaw.is_finite()
-                && new_pitch.is_finite()
-            {
+            if is_pose_finite(new_x, new_y, new_z, new_yaw, new_pitch) {
                 // Always pass `entity.get_world()` so a player dimension change mid-loop cannot trap.
                 let ent_world = entity.get_world();
                 entity
@@ -1490,44 +1515,21 @@ async fn handle_manipulate_entity(
             apply_nbt_to_entity(&entity, &delta);
         }
 
-        match entry.passengers {
+        match &entry.passengers {
             PassengerManipulation::None => {}
-            PassengerManipulation::RemoveAll => {
-                entity.eject_passengers().await;
-            }
-            PassengerManipulation::AddList(ids) => {
-                for pid in ids {
+            PassengerManipulation::RemoveAll => entity.eject_passengers().await,
+            PassengerManipulation::AddList(ids) | PassengerManipulation::RemoveList(ids) => {
+                let is_add = matches!(entry.passengers, PassengerManipulation::AddList(_));
+                for &pid in ids {
                     if pid == entry.uuid {
                         continue;
                     }
                     if let Some(p) = world.get_entity_by_uuid(uuid_to_wit(pid))
-                        && p.get_type() != EntityType::Player
+                        && is_entity_editable(state, p.get_type())
                     {
-                        let p_type = entity_type_to_id(p.get_type());
-                        let p_allowed = {
-                            let st = state.lock().unwrap();
-                            st.config.is_entity_allowed(&p_type)
-                        };
-                        if p_allowed {
+                        if is_add {
                             entity.add_passenger(p).await;
-                        }
-                    }
-                }
-            }
-            PassengerManipulation::RemoveList(ids) => {
-                for pid in ids {
-                    if pid == entry.uuid {
-                        continue;
-                    }
-                    if let Some(p) = world.get_entity_by_uuid(uuid_to_wit(pid))
-                        && p.get_type() != EntityType::Player
-                    {
-                        let p_type = entity_type_to_id(p.get_type());
-                        let p_allowed = {
-                            let st = state.lock().unwrap();
-                            st.config.is_entity_allowed(&p_type)
-                        };
-                        if p_allowed {
+                        } else {
                             entity.remove_passenger(p).await;
                         }
                     }
@@ -1544,37 +1546,21 @@ async fn handle_delete_entity(
     player: &Player,
     reader: &mut BufReader<'_>,
 ) -> Result<(), String> {
-    let collection_limit = {
-        let st = state.lock().unwrap();
-        st.config.collection_read_limit()
-    };
+    let collection_limit = lock_state(state).config.collection_read_limit();
     let pkt = C2sDeleteEntity::read(reader, collection_limit).map_err(|e| e.to_string())?;
     if !player_has_axiom_perm(player, AxiomPermission::EntityDelete).await {
         return Ok(());
     }
 
     let world = player.get_world();
-    let world_allowed = {
-        let st = state.lock().unwrap();
-        st.config.is_world_allowed(&world.get_name())
-    };
-    if !world_allowed {
+    if !is_world_allowed(state, &world) {
         return Ok(());
     }
 
     for uuid in pkt.uuids {
-        let Some(entity) = world.get_entity_by_uuid(uuid_to_wit(uuid)) else {
-            continue;
-        };
-        if entity.get_type() == EntityType::Player {
-            continue;
-        }
-        let type_id = entity_type_to_id(entity.get_type());
-        let allowed = {
-            let st = state.lock().unwrap();
-            st.config.is_entity_allowed(&type_id)
-        };
-        if allowed {
+        if let Some(entity) = world.get_entity_by_uuid(uuid_to_wit(uuid))
+            && is_entity_editable(state, entity.get_type())
+        {
             entity.remove();
         }
     }
@@ -1586,7 +1572,7 @@ async fn handle_marker_nbt_request(
     reader: &mut BufReader<'_>,
 ) -> Result<(), String> {
     let pkt = C2sMarkerNbtRequest::read(reader).map_err(|e| e.to_string())?;
-    // Pumpkin 0.3.0+26.4-26.70 does not expose MarkerEntity.data NBT; return an empty compound so
+    // Pumpkin 0.3.1+26.4.1-26.70 does not expose MarkerEntity.data NBT; return an empty compound so
     // the client never stalls if a marker request is issued.
     send_payload(
         player,
@@ -1603,7 +1589,7 @@ async fn handle_annotation_update(
     reader: &mut BufReader<'_>,
 ) -> Result<(), String> {
     let (enabled, collection_limit, max_pkt_size) = {
-        let st = state.lock().unwrap();
+        let st = lock_state(state);
         (
             st.config.raw.allow_annotations,
             st.config.collection_read_limit(),
@@ -1625,25 +1611,29 @@ async fn handle_annotation_update(
 
     let world = player.get_world();
     let world_name = world.get_name();
-    let allowed = {
-        let st = state.lock().unwrap();
-        st.config.is_world_allowed(&world_name)
-    };
-    if !allowed {
+    if !is_world_allowed(state, &world) {
         return Ok(());
     }
 
-    let active_uuids: HashSet<crate::protocol::Uuid> = {
-        let mut st = state.lock().unwrap();
+    let (active_uuids, save_snapshot) = {
+        let mut st = lock_state(state);
         let dirty = st.get_or_load_annotations(&world_name).apply(&actions);
-        if dirty {
-            st.save_world_annotations(&world_name);
-        }
-        st.sessions
+        let snapshot = dirty.then(|| {
+            (
+                st.data_folder.clone(),
+                st.get_or_load_annotations(&world_name).save_bytes(),
+            )
+        });
+        let uuids = st
+            .sessions
             .iter()
             .filter_map(|(id, s)| s.active.then_some(*id))
-            .collect()
+            .collect::<HashSet<_>>();
+        (uuids, snapshot)
     };
+    if let Some((data_folder, bytes)) = save_snapshot {
+        save_world_annotations_bytes(&data_folder, &world_name, &bytes);
+    }
 
     let broadcast = encode_annotation_updates(&actions);
     for p in get_world_players(world) {
@@ -1661,7 +1651,7 @@ async fn handle_upload_blueprint(
     reader: &mut BufReader<'_>,
 ) -> Result<(), String> {
     let (enabled, max_block_state_id, max_bytes, data_folder) = {
-        let st = state.lock().unwrap();
+        let st = lock_state(state);
         (
             st.config.raw.blueprint_sharing,
             st.max_block_state_id,
@@ -1684,10 +1674,7 @@ async fn handle_upload_blueprint(
         return Err(format!("invalid blueprint upload path: {path_str}"));
     };
 
-    let max_nbt = {
-        let st = state.lock().unwrap();
-        st.config.nbt_accounter_limit()
-    };
+    let max_nbt = lock_state(state).config.nbt_accounter_limit();
     let encoded = encode_bp_file(
         &bp,
         |state_id| {
@@ -1718,19 +1705,16 @@ async fn handle_upload_blueprint(
     }
     fs::write(&target_file, encoded).map_err(|e| format!("failed to write blueprint: {e}"))?;
 
-    // Refresh manifest for all active Axiom players with manifest permission
-    let active_uuids: HashSet<crate::protocol::Uuid> = {
-        let st = state.lock().unwrap();
-        st.sessions
-            .iter()
-            .filter_map(|(id, s)| s.active.then_some(*id))
-            .collect()
-    };
+    // Scan once and broadcast the refreshed manifest to all active Axiom players with permission
+    let active_uuids = active_session_uuids(state);
+    let manifest_packets = build_blueprint_manifest_packets(&data_folder, max_nbt);
     for p in server.get_all_players() {
         if active_uuids.contains(&wit_to_uuid(p.get_id()))
             && player_has_axiom_perm(&p, AxiomPermission::BlueprintManifest).await
         {
-            send_blueprint_manifest(&p, &data_folder, max_nbt).await;
+            for pkt in &manifest_packets {
+                send_payload(&p, s2c::BLUEPRINT_MANIFEST, pkt.clone()).await;
+            }
         }
     }
     Ok(())
@@ -1743,7 +1727,7 @@ async fn handle_request_blueprint(
 ) -> Result<(), String> {
     let path_str = reader.read_string(32_767).map_err(|e| e.to_string())?;
     let (enabled, data_folder, void_air_id, structure_void_id, max_block_state_id, max_nbt) = {
-        let st = state.lock().unwrap();
+        let st = lock_state(state);
         (
             st.config.raw.blueprint_sharing,
             st.data_folder.clone(),
@@ -1761,18 +1745,19 @@ async fn handle_request_blueprint(
         return Ok(());
     };
     let file_path = data_folder.join("blueprints").join(&rel_path);
+    let Ok(meta) = fs::metadata(&file_path) else {
+        return Ok(());
+    };
+    if meta.len() > MAX_BLUEPRINT_FILE_BYTES {
+        return Ok(());
+    }
     let Ok(bytes) = fs::read(&file_path) else {
         return Ok(());
     };
 
     let bp = decode_bp_file(
         &bytes,
-        |name, props| {
-            let bare = name.strip_prefix("minecraft:").unwrap_or(name);
-            resolve_block_state(bare, props)
-                .or_else(|| resolve_block_state(name, props))
-                .map(u32::from)
-        },
+        |name, props| resolve_block_state_any(name, props).map(u32::from),
         void_air_id,
         structure_void_id,
         max_nbt,
@@ -1782,14 +1767,6 @@ async fn handle_request_blueprint(
     let payload = encode_s2c_response_blueprint(&path_str, &bp, max_block_state_id);
     send_payload(player, s2c::RESPONSE_BLUEPRINT, payload).await;
     Ok(())
-}
-
-fn is_state_disallowed(state: &Arc<Mutex<PluginState>>, state_id: u16) -> bool {
-    let st = state.lock().unwrap();
-    if st.config.raw.disallowed_blocks.is_empty() {
-        return false;
-    }
-    block_state_to_info(state_id).is_some_and(|info| st.config.is_block_disallowed(&info.name))
 }
 
 async fn get_or_load_chunk(
@@ -1806,9 +1783,9 @@ async fn get_or_load_chunk(
     if max_load_dist <= 0 {
         return None;
     }
-    let dx = (cx - player_cx).abs();
-    let dz = (cz - player_cz).abs();
-    if dx.max(dz) > max_load_dist {
+    let dx = (i64::from(cx) - i64::from(player_cx)).abs();
+    let dz = (i64::from(cz) - i64::from(player_cz)).abs();
+    if dx.max(dz) > i64::from(max_load_dist) {
         return None;
     }
     world.load_chunk(cx, cz, false).await

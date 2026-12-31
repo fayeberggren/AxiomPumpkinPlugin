@@ -5,8 +5,6 @@ use super::{BufReader, BufWriter, ProtoResult, ProtocolError};
 
 /// Number of block entries in one 16x16x16 chunk section.
 pub const BLOCK_SECTION_SIZE: usize = 4096;
-/// Number of 4x4x4 biome quart entries in one 16x16x16 chunk section.
-pub const BIOME_SECTION_SIZE: usize = 64;
 
 /// Computes `ceil(log2(count))`, minimum 1.
 pub const fn ceil_log2(count: usize) -> u8 {
@@ -22,10 +20,57 @@ pub const fn block_section_index(x: usize, y: usize, z: usize) -> usize {
     (y << 8) | (z << 4) | x
 }
 
-/// Computes the dense storage index inside a 4x4x4 biome section (`y` major, then `z`, then `x`).
-#[inline]
-pub const fn biome_section_index(qx: usize, qy: usize, qz: usize) -> usize {
-    (qy << 4) | (qz << 2) | qx
+/// Packs `values` into Minecraft 1.16+ non-spanning 64-bit words at `bits` per entry, calling
+/// `emit(word)` for each packed word.
+///
+/// Time complexity: O(n) in `values.len()`.
+pub fn pack_paletted_longs(values: &[u32], bits: u8, mut emit: impl FnMut(u64)) {
+    if bits == 0 || bits > 32 {
+        return;
+    }
+    let values_per_long = 64 / usize::from(bits);
+    let bits_usize = usize::from(bits);
+    for chunk in values.chunks(values_per_long) {
+        let mut word = 0u64;
+        for (slot, &val) in chunk.iter().enumerate() {
+            word |= u64::from(val) << (slot * bits_usize);
+        }
+        emit(word);
+    }
+}
+
+/// Unpacks up to `entry_count` bit-packed entries of width `bits` from `words`, mapping each raw
+/// entry through `resolve`.
+///
+/// Time complexity: O(entry_count).
+pub fn unpack_paletted_longs(
+    words: impl Iterator<Item = ProtoResult<u64>>,
+    entry_count: usize,
+    bits: u8,
+    mut resolve: impl FnMut(u32) -> ProtoResult<u32>,
+) -> ProtoResult<Vec<u32>> {
+    if bits == 0 || bits > 32 {
+        return Err(ProtocolError::InvalidData(format!(
+            "invalid palette bits per entry: {bits}"
+        )));
+    }
+    let values_per_long = 64 / usize::from(bits);
+    let bits_usize = usize::from(bits);
+    let mask = (1u64 << bits) - 1;
+    let mut entries = Vec::with_capacity(entry_count);
+
+    for word_res in words {
+        let word = word_res?;
+        let take = (entry_count - entries.len()).min(values_per_long);
+        for slot in 0..take {
+            let raw_val = ((word >> (slot * bits_usize)) & mask) as u32;
+            entries.push(resolve(raw_val)?);
+        }
+        if entries.len() == entry_count {
+            break;
+        }
+    }
+    Ok(entries)
 }
 
 /// Decoded section palette (block states or biomes), storing homogeneous sections in O(1) memory
@@ -68,7 +113,7 @@ impl PalettedSection {
     pub fn get(&self, index: usize) -> u32 {
         match self {
             Self::Single { value, .. } => *value,
-            Self::Dense(v) => v[index],
+            Self::Dense(v) => v.get(index).copied().unwrap_or(0),
         }
     }
 
@@ -133,27 +178,6 @@ impl PalettedSection {
     pub fn write_section_biomes(&self, writer: &mut BufWriter, max_biome_id: usize) {
         debug_assert_eq!(self.len(), BLOCK_SECTION_SIZE);
         write_paletted_container(writer, self, 1, 8, ceil_log2(max_biome_id));
-    }
-
-    /// Reads a Minecraft 26.4 `PalettedContainer` for legacy 4x4x4 biomes (64 quart entries).
-    ///
-    /// Time complexity: O(1) for `Single`, O(64) for indirect/direct.
-    pub fn read_biomes(reader: &mut BufReader<'_>, max_biome_id: usize) -> ProtoResult<Self> {
-        read_paletted_container(
-            reader,
-            BIOME_SECTION_SIZE,
-            3,
-            ceil_log2(max_biome_id),
-            max_biome_id,
-        )
-    }
-
-    /// Writes a Minecraft 26.4 `PalettedContainer` for biomes (64 quart entries).
-    ///
-    /// Time complexity: O(1) for `Single`, O(64) for `Dense`.
-    pub fn write_biomes(&self, writer: &mut BufWriter, max_biome_id: usize) {
-        debug_assert_eq!(self.len(), BIOME_SECTION_SIZE);
-        write_paletted_container(writer, self, 1, 3, ceil_log2(max_biome_id));
     }
 
     /// Returns `true` if every entry equals `empty_id`.
@@ -221,35 +245,27 @@ fn read_paletted_container(
 
     let values_per_long = 64 / usize::from(bits);
     let long_count = entry_count.div_ceil(values_per_long);
-    let mask = (1u64 << bits) - 1;
-
-    let mut entries = Vec::with_capacity(entry_count);
-    for _ in 0..long_count {
-        let word = reader.read_u64()?;
-        for slot in 0..values_per_long {
-            if entries.len() == entry_count {
-                break;
-            }
-            let raw_val = ((word >> (slot * usize::from(bits))) & mask) as u32;
-            let resolved = match &palette {
-                Some(pal) => *pal.get(raw_val as usize).ok_or_else(|| {
-                    ProtocolError::InvalidData(format!(
-                        "palette index {raw_val} out of bounds (len {})",
-                        pal.len()
-                    ))
-                })?,
-                None => {
-                    if (raw_val as usize) >= max_valid_id {
-                        return Err(ProtocolError::InvalidData(format!(
-                            "direct palette id {raw_val} out of range 0..{max_valid_id}"
-                        )));
-                    }
-                    raw_val
+    let entries = unpack_paletted_longs(
+        (0..long_count).map(|_| reader.read_u64()),
+        entry_count,
+        bits,
+        |raw_val| match &palette {
+            Some(pal) => pal.get(raw_val as usize).copied().ok_or_else(|| {
+                ProtocolError::InvalidData(format!(
+                    "palette index {raw_val} out of bounds (len {})",
+                    pal.len()
+                ))
+            }),
+            None => {
+                if (raw_val as usize) >= max_valid_id {
+                    return Err(ProtocolError::InvalidData(format!(
+                        "direct palette id {raw_val} out of range 0..{max_valid_id}"
+                    )));
                 }
-            };
-            entries.push(resolved);
-        }
-    }
+                Ok(raw_val)
+            }
+        },
+    )?;
 
     Ok(PalettedSection::from_dense(entries))
 }
@@ -273,13 +289,11 @@ fn write_paletted_container(
         PalettedSection::Dense(entries) => entries.as_slice(),
     };
 
-    if entries.is_empty() {
+    let Some(&first) = entries.first() else {
         writer.write_u8(0);
         writer.write_varint(0);
         return;
-    }
-
-    let first = entries[0];
+    };
     if entries.iter().all(|&v| v == first) {
         writer.write_u8(0);
         writer.write_varint(first as i32);
@@ -289,18 +303,23 @@ fn write_paletted_container(
     let max_indirect_entries = 1usize << max_indirect_bits;
     let mut palette: Vec<u32> = Vec::new();
     let mut index_map = HashMap::<u32, u32>::new();
+    let mut mapped = Vec::with_capacity(entries.len());
     let mut use_direct = false;
 
     for &val in entries {
-        if let Entry::Vacant(e) = index_map.entry(val) {
-            if palette.len() >= max_indirect_entries {
-                use_direct = true;
-                break;
+        let pal_idx = match index_map.entry(val) {
+            Entry::Occupied(e) => *e.get(),
+            Entry::Vacant(e) => {
+                if palette.len() >= max_indirect_entries {
+                    use_direct = true;
+                    break;
+                }
+                let idx = palette.len() as u32;
+                palette.push(val);
+                *e.insert(idx)
             }
-            let idx = palette.len() as u32;
-            palette.push(val);
-            e.insert(idx);
-        }
+        };
+        mapped.push(pal_idx);
     }
 
     let bits = if use_direct {
@@ -317,22 +336,6 @@ fn write_paletted_container(
         }
     }
 
-    let values_per_long = 64 / usize::from(bits);
-    let mut idx = 0usize;
-    while idx < entries.len() {
-        let mut word: u64 = 0;
-        for slot in 0..values_per_long {
-            if idx >= entries.len() {
-                break;
-            }
-            let encoded = if use_direct {
-                u64::from(entries[idx])
-            } else {
-                u64::from(index_map[&entries[idx]])
-            };
-            word |= encoded << (slot * usize::from(bits));
-            idx += 1;
-        }
-        writer.write_u64(word);
-    }
+    let to_pack = if use_direct { entries } else { &mapped };
+    pack_paletted_longs(to_pack, bits, |word| writer.write_u64(word));
 }

@@ -84,57 +84,68 @@ pub fn biome_id_from_identifier(identifier: &str) -> Option<u8> {
         .map(|idx| idx as u8)
 }
 
+/// Strictly sorted self-named block entity IDs where block name `"<id>"` maps to `"minecraft:<id>"`.
+const SELF_NAMED_BLOCK_ENTITIES: [&str; 36] = [
+    "minecraft:barrel",
+    "minecraft:beacon",
+    "minecraft:bell",
+    "minecraft:blast_furnace",
+    "minecraft:brewing_stand",
+    "minecraft:calibrated_sculk_sensor",
+    "minecraft:chest",
+    "minecraft:chiseled_bookshelf",
+    "minecraft:comparator",
+    "minecraft:conduit",
+    "minecraft:crafter",
+    "minecraft:creaking_heart",
+    "minecraft:daylight_detector",
+    "minecraft:decorated_pot",
+    "minecraft:dispenser",
+    "minecraft:dropper",
+    "minecraft:enchanting_table",
+    "minecraft:end_gateway",
+    "minecraft:end_portal",
+    "minecraft:ender_chest",
+    "minecraft:furnace",
+    "minecraft:hopper",
+    "minecraft:jigsaw",
+    "minecraft:jukebox",
+    "minecraft:lectern",
+    "minecraft:potent_sulfur",
+    "minecraft:sculk_catalyst",
+    "minecraft:sculk_sensor",
+    "minecraft:sculk_shrieker",
+    "minecraft:smoker",
+    "minecraft:structure_block",
+    "minecraft:test_block",
+    "minecraft:test_instance_block",
+    "minecraft:trapped_chest",
+    "minecraft:trial_spawner",
+    "minecraft:vault",
+];
+
 /// Maps a vanilla block registry name (with or without `"minecraft:"`) to its block entity ID
 /// supported by Pumpkin's `World::set_block_entity_nbt`.
 ///
-/// Time complexity: O(1).
+/// Time complexity: O(log K) via binary search over `SELF_NAMED_BLOCK_ENTITIES` (`K = 36`).
 pub fn block_entity_id_for_block(block_name: &str) -> Option<&'static str> {
     let name = block_name.strip_prefix("minecraft:").unwrap_or(block_name);
+    if let Ok(idx) = SELF_NAMED_BLOCK_ENTITIES.binary_search_by_key(&name, |entry| {
+        entry.strip_prefix("minecraft:").unwrap_or(entry)
+    }) {
+        return Some(SELF_NAMED_BLOCK_ENTITIES[idx]);
+    }
     match name {
-        "barrel" => Some("minecraft:barrel"),
-        "beacon" => Some("minecraft:beacon"),
         "beehive" | "bee_nest" => Some("minecraft:beehive"),
-        "bell" => Some("minecraft:bell"),
-        "blast_furnace" => Some("minecraft:blast_furnace"),
-        "brewing_stand" => Some("minecraft:brewing_stand"),
         "suspicious_sand" | "suspicious_gravel" => Some("minecraft:brushable_block"),
-        "calibrated_sculk_sensor" => Some("minecraft:calibrated_sculk_sensor"),
         "campfire" | "soul_campfire" => Some("minecraft:campfire"),
-        "chest" => Some("minecraft:chest"),
-        "chiseled_bookshelf" => Some("minecraft:chiseled_bookshelf"),
         "command_block" | "repeating_command_block" | "chain_command_block" => {
             Some("minecraft:command_block")
         }
-        "comparator" => Some("minecraft:comparator"),
-        "conduit" => Some("minecraft:conduit"),
-        "crafter" => Some("minecraft:crafter"),
-        "creaking_heart" => Some("minecraft:creaking_heart"),
-        "daylight_detector" => Some("minecraft:daylight_detector"),
-        "decorated_pot" => Some("minecraft:decorated_pot"),
-        "dispenser" => Some("minecraft:dispenser"),
-        "dropper" => Some("minecraft:dropper"),
-        "enchanting_table" => Some("minecraft:enchanting_table"),
-        "end_gateway" => Some("minecraft:end_gateway"),
-        "end_portal" => Some("minecraft:end_portal"),
-        "ender_chest" => Some("minecraft:ender_chest"),
-        "furnace" => Some("minecraft:furnace"),
-        "hopper" => Some("minecraft:hopper"),
-        "jigsaw" => Some("minecraft:jigsaw"),
-        "jukebox" => Some("minecraft:jukebox"),
-        "lectern" => Some("minecraft:lectern"),
         "spawner" => Some("minecraft:mob_spawner"),
         "moving_piston" => Some("minecraft:piston"),
-        "sculk_catalyst" => Some("minecraft:sculk_catalyst"),
-        "sculk_sensor" => Some("minecraft:sculk_sensor"),
-        "sculk_shrieker" => Some("minecraft:sculk_shrieker"),
-        "smoker" => Some("minecraft:smoker"),
-        "structure_block" => Some("minecraft:structure_block"),
-        "test_block" => Some("minecraft:test_block"),
-        "test_instance_block" => Some("minecraft:test_instance_block"),
-        "trapped_chest" => Some("minecraft:trapped_chest"),
-        "trial_spawner" => Some("minecraft:trial_spawner"),
-        "vault" => Some("minecraft:vault"),
-        "potent_sulfur" => Some("minecraft:potent_sulfur"),
+        "piston_head" => None,
+        _ if name == "copper_chest" || name.ends_with("_copper_chest") => Some("minecraft:chest"),
         _ if name.ends_with("_bed") => Some("minecraft:bed"),
         _ if name.ends_with("_banner") => Some("minecraft:banner"),
         _ if name == "shulker_box" || name.ends_with("_shulker_box") => {

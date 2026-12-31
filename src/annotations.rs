@@ -2,6 +2,10 @@ use crate::protocol::{BufReader, BufWriter, ProtoResult, ProtocolError, Uuid};
 
 const ANNOTATIONS_FILE_MAGIC: [u8; 4] = *b"AXAN";
 const ANNOTATIONS_FILE_VERSION: u8 = 1;
+const OPAQUE_ALPHA: i32 = 0xFF00_0000u32 as i32;
+const MAX_ANNOTATIONS_PER_WORLD: usize = 4096;
+/// Keep full-sync payloads safely under Minecraft's 1 MiB S2C custom-payload limit.
+const MAX_ANNOTATION_SYNC_BYTES: usize = 900_000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AnnotationData {
@@ -74,117 +78,63 @@ impl AnnotationData {
 
     pub fn read(reader: &mut BufReader<'_>, max_bytes: usize) -> ProtoResult<Self> {
         match reader.read_u8()? {
-            0 => {
-                let x = reader.read_varint()?;
-                let y = reader.read_varint()?;
-                let z = reader.read_varint()?;
-                let line_width = reader.read_f32()?;
-                let colour = reader.read_i32()? | (0xFF00_0000u32 as i32);
-                let offsets = reader.read_byte_array(max_bytes)?;
-                Ok(Self::Line {
-                    x,
-                    y,
-                    z,
-                    line_width,
-                    colour,
-                    offsets,
-                })
-            }
-            1 => {
-                let text = reader.read_string(32_767)?;
-                let pos = [reader.read_f32()?, reader.read_f32()?, reader.read_f32()?];
-                let rot = [
-                    reader.read_f32()?,
-                    reader.read_f32()?,
-                    reader.read_f32()?,
-                    reader.read_f32()?,
-                ];
-                let direction = reader.read_u8()?;
-                let fallback_yaw = reader.read_f32()?;
-                let scale = reader.read_f32()?;
-                let billboard_mode = reader.read_u8()?;
-                let colour = reader.read_i32()?;
-                let shadow = reader.read_bool()?;
-                Ok(Self::Text {
-                    text,
-                    pos,
-                    rot,
-                    direction,
-                    fallback_yaw,
-                    scale,
-                    billboard_mode,
-                    colour,
-                    shadow,
-                })
-            }
-            2 => {
-                let image_url = reader.read_string(32_767)?;
-                let pos = [reader.read_f32()?, reader.read_f32()?, reader.read_f32()?];
-                let rot = [
-                    reader.read_f32()?,
-                    reader.read_f32()?,
-                    reader.read_f32()?,
-                    reader.read_f32()?,
-                ];
-                let direction = reader.read_u8()?;
-                let fallback_yaw = reader.read_f32()?;
-                let width = reader.read_f32()?;
-                let opacity = reader.read_f32()?;
-                let billboard_mode = reader.read_u8()?;
-                Ok(Self::Image {
-                    image_url,
-                    pos,
-                    rot,
-                    direction,
-                    fallback_yaw,
-                    width,
-                    opacity,
-                    billboard_mode,
-                })
-            }
-            3 => {
-                let x = reader.read_varint()?;
-                let y = reader.read_varint()?;
-                let z = reader.read_varint()?;
-                let offset_count = reader.read_varint()?;
-                let colour = reader.read_i32()? | (0xFF00_0000u32 as i32);
-                let offsets = reader.read_byte_array(max_bytes)?;
-                Ok(Self::FreehandOutline {
-                    x,
-                    y,
-                    z,
-                    offset_count,
-                    colour,
-                    offsets,
-                })
-            }
+            0 => Ok(Self::Line {
+                x: reader.read_varint()?,
+                y: reader.read_varint()?,
+                z: reader.read_varint()?,
+                line_width: reader.read_f32()?,
+                colour: reader.read_i32()? | OPAQUE_ALPHA,
+                offsets: reader.read_byte_array(max_bytes)?,
+            }),
+            1 => Ok(Self::Text {
+                text: reader.read_string(32_767)?,
+                pos: reader.read_f32_array()?,
+                rot: reader.read_f32_array()?,
+                direction: reader.read_u8()?,
+                fallback_yaw: reader.read_f32()?,
+                scale: reader.read_f32()?,
+                billboard_mode: reader.read_u8()?,
+                colour: reader.read_i32()?,
+                shadow: reader.read_bool()?,
+            }),
+            2 => Ok(Self::Image {
+                image_url: reader.read_string(32_767)?,
+                pos: reader.read_f32_array()?,
+                rot: reader.read_f32_array()?,
+                direction: reader.read_u8()?,
+                fallback_yaw: reader.read_f32()?,
+                width: reader.read_f32()?,
+                opacity: reader.read_f32()?,
+                billboard_mode: reader.read_u8()?,
+            }),
+            3 => Ok(Self::FreehandOutline {
+                x: reader.read_varint()?,
+                y: reader.read_varint()?,
+                z: reader.read_varint()?,
+                offset_count: reader.read_varint()?,
+                colour: reader.read_i32()? | OPAQUE_ALPHA,
+                offsets: reader.read_byte_array(max_bytes)?,
+            }),
             4 => {
                 let count = reader.read_varint_usize("lines_outline_positions", max_bytes / 8)?;
                 let mut positions = Vec::with_capacity(count.min(256));
                 for _ in 0..count {
                     positions.push(reader.read_i64()?);
                 }
-                let colour = reader.read_i32()? | (0xFF00_0000u32 as i32);
-                Ok(Self::LinesOutline { positions, colour })
-            }
-            5 => {
-                let from_x = reader.read_varint()?;
-                let from_y = reader.read_varint()?;
-                let from_z = reader.read_varint()?;
-                let to_x = reader.read_varint()?;
-                let to_y = reader.read_varint()?;
-                let to_z = reader.read_varint()?;
-                let colour = reader.read_i32()? | (0xFF00_0000u32 as i32);
-                Ok(Self::BoxOutline {
-                    from_x,
-                    from_y,
-                    from_z,
-                    to_x,
-                    to_y,
-                    to_z,
-                    colour,
+                Ok(Self::LinesOutline {
+                    positions,
+                    colour: reader.read_i32()? | OPAQUE_ALPHA,
                 })
             }
+            5 => Ok(Self::BoxOutline {
+                from_x: reader.read_varint()?,
+                from_y: reader.read_varint()?,
+                from_z: reader.read_varint()?,
+                to_x: reader.read_varint()?,
+                to_y: reader.read_varint()?,
+                to_z: reader.read_varint()?,
+                colour: reader.read_i32()? | OPAQUE_ALPHA,
+            }),
             other => Err(ProtocolError::InvalidData(format!(
                 "unknown annotation data type: {other}"
             ))),
@@ -206,7 +156,7 @@ impl AnnotationData {
                 writer.write_varint(*y);
                 writer.write_varint(*z);
                 writer.write_f32(*line_width);
-                writer.write_i32(*colour | (0xFF00_0000u32 as i32));
+                writer.write_i32(*colour | OPAQUE_ALPHA);
                 writer.write_byte_array(offsets);
             }
             Self::Text {
@@ -222,12 +172,8 @@ impl AnnotationData {
             } => {
                 writer.write_u8(1);
                 writer.write_string(text);
-                for &v in pos {
-                    writer.write_f32(v);
-                }
-                for &v in rot {
-                    writer.write_f32(v);
-                }
+                writer.write_f32_array(pos);
+                writer.write_f32_array(rot);
                 writer.write_u8(*direction);
                 writer.write_f32(*fallback_yaw);
                 writer.write_f32(*scale);
@@ -247,12 +193,8 @@ impl AnnotationData {
             } => {
                 writer.write_u8(2);
                 writer.write_string(image_url);
-                for &v in pos {
-                    writer.write_f32(v);
-                }
-                for &v in rot {
-                    writer.write_f32(v);
-                }
+                writer.write_f32_array(pos);
+                writer.write_f32_array(rot);
                 writer.write_u8(*direction);
                 writer.write_f32(*fallback_yaw);
                 writer.write_f32(*width);
@@ -272,7 +214,7 @@ impl AnnotationData {
                 writer.write_varint(*y);
                 writer.write_varint(*z);
                 writer.write_varint(*offset_count);
-                writer.write_i32(*colour | (0xFF00_0000u32 as i32));
+                writer.write_i32(*colour | OPAQUE_ALPHA);
                 writer.write_byte_array(offsets);
             }
             Self::LinesOutline { positions, colour } => {
@@ -281,7 +223,7 @@ impl AnnotationData {
                 for &p in positions {
                     writer.write_i64(p);
                 }
-                writer.write_i32(*colour | (0xFF00_0000u32 as i32));
+                writer.write_i32(*colour | OPAQUE_ALPHA);
             }
             Self::BoxOutline {
                 from_x,
@@ -299,7 +241,7 @@ impl AnnotationData {
                 writer.write_varint(*to_x);
                 writer.write_varint(*to_y);
                 writer.write_varint(*to_z);
-                writer.write_i32(*colour | (0xFF00_0000u32 as i32));
+                writer.write_i32(*colour | OPAQUE_ALPHA);
             }
         }
     }
@@ -326,17 +268,12 @@ impl AnnotationUpdateAction {
             }),
             2 => Ok(Self::Move {
                 uuid: reader.read_uuid()?,
-                to: [reader.read_f32()?, reader.read_f32()?, reader.read_f32()?],
+                to: reader.read_f32_array()?,
             }),
             3 => Ok(Self::ClearAll),
             4 => Ok(Self::Rotate {
                 uuid: reader.read_uuid()?,
-                to: [
-                    reader.read_f32()?,
-                    reader.read_f32()?,
-                    reader.read_f32()?,
-                    reader.read_f32()?,
-                ],
+                to: reader.read_f32_array()?,
             }),
             other => Err(ProtocolError::InvalidData(format!(
                 "unknown annotation update action: {other}"
@@ -358,17 +295,13 @@ impl AnnotationUpdateAction {
             Self::Move { uuid, to } => {
                 writer.write_u8(2);
                 writer.write_uuid(*uuid);
-                for &v in to {
-                    writer.write_f32(v);
-                }
+                writer.write_f32_array(to);
             }
             Self::ClearAll => writer.write_u8(3),
             Self::Rotate { uuid, to } => {
                 writer.write_u8(4);
                 writer.write_uuid(*uuid);
-                for &v in to {
-                    writer.write_f32(v);
-                }
+                writer.write_f32_array(to);
             }
         }
     }
@@ -419,23 +352,46 @@ impl WorldAnnotations {
 
     /// Applies incoming annotation actions and returns `true` if any stored annotation changed.
     ///
+    /// Enforces [`MAX_ANNOTATIONS_PER_WORLD`] and [`MAX_ANNOTATION_SYNC_BYTES`] so world sync
+    /// payloads never exceed Minecraft's 1 MiB S2C custom-payload limit.
+    ///
     /// Time complexity: O(a * n) where `a` is actions and `n` is stored annotations.
     pub fn apply(&mut self, actions: &[AnnotationUpdateAction]) -> bool {
         let mut dirty = false;
+        let mut approx_bytes = self.encode_full_sync().len();
         for action in actions {
             match action {
                 AnnotationUpdateAction::Create { uuid, data } => {
+                    let mut encoded = BufWriter::new();
+                    data.write(&mut encoded);
+                    let entry_bytes = 1 + 16 + encoded.len();
                     if let Some((_, existing)) = self.entries.iter_mut().find(|(id, _)| id == uuid)
                     {
-                        *existing = data.clone();
-                    } else {
+                        let mut old = BufWriter::new();
+                        existing.write(&mut old);
+                        let old_bytes = 1 + 16 + old.len();
+                        let next_bytes = approx_bytes
+                            .saturating_sub(old_bytes)
+                            .saturating_add(entry_bytes);
+                        if next_bytes <= MAX_ANNOTATION_SYNC_BYTES {
+                            *existing = data.clone();
+                            approx_bytes = next_bytes;
+                            dirty = true;
+                        }
+                    } else if self.entries.len() < MAX_ANNOTATIONS_PER_WORLD
+                        && approx_bytes.saturating_add(entry_bytes) <= MAX_ANNOTATION_SYNC_BYTES
+                    {
                         self.entries.push((*uuid, data.clone()));
+                        approx_bytes = approx_bytes.saturating_add(entry_bytes);
+                        dirty = true;
                     }
-                    dirty = true;
                 }
                 AnnotationUpdateAction::Delete { uuid } => {
                     if let Some(idx) = self.entries.iter().position(|(id, _)| id == uuid) {
-                        self.entries.remove(idx);
+                        let (_, removed) = self.entries.remove(idx);
+                        let mut old = BufWriter::new();
+                        removed.write(&mut old);
+                        approx_bytes = approx_bytes.saturating_sub(1 + 16 + old.len());
                         dirty = true;
                     }
                 }
@@ -449,6 +405,7 @@ impl WorldAnnotations {
                 AnnotationUpdateAction::ClearAll => {
                     if !self.entries.is_empty() {
                         self.entries.clear();
+                        approx_bytes = 6;
                         dirty = true;
                     }
                 }
@@ -468,15 +425,15 @@ impl WorldAnnotations {
     ///
     /// Time complexity: O(n) in stored annotations `n`.
     pub fn encode_full_sync(&self) -> Vec<u8> {
-        let mut actions = Vec::with_capacity(self.entries.len() + 1);
-        actions.push(AnnotationUpdateAction::ClearAll);
+        let mut w = BufWriter::new();
+        w.write_varint((self.entries.len() + 1) as i32);
+        w.write_u8(3); // ClearAll
         for (uuid, data) in &self.entries {
-            actions.push(AnnotationUpdateAction::Create {
-                uuid: *uuid,
-                data: data.clone(),
-            });
+            w.write_u8(0); // Create
+            w.write_uuid(*uuid);
+            data.write(&mut w);
         }
-        encode_annotation_updates(&actions)
+        w.into_bytes()
     }
 
     /// Serializes stored annotations to disk bytes.

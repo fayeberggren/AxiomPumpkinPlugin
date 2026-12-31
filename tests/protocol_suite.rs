@@ -742,4 +742,153 @@ fn permissions_restrictions_config_rate_limit_and_biomes() {
         Some("minecraft:mob_spawner")
     );
     assert_eq!(block_entity_id_for_block("minecraft:stone"), None);
+    assert_eq!(block_entity_id_for_block("minecraft:piston_head"), None);
+    assert_eq!(
+        block_entity_id_for_block("minecraft:copper_chest"),
+        Some("minecraft:chest")
+    );
+    assert_eq!(
+        block_entity_id_for_block("minecraft:oxidized_copper_chest"),
+        Some("minecraft:chest")
+    );
+    assert_eq!(
+        block_entity_id_for_block("minecraft:vault"),
+        Some("minecraft:vault")
+    );
+}
+
+#[test]
+fn safety_limits_and_regression_guards() {
+    use axiom_pumpkin_plugin::{blueprints::BLUEPRINT_MAGIC, protocol::ProtocolError};
+    use flate2::{Compression, write::GzEncoder};
+
+    // 1. Gzip bomb in .bp file is rejected instead of exhausting memory
+    let mut header_buf = BufWriter::new();
+    let header_nbt = BlueprintHeader {
+        version: 2,
+        name: "bomb".into(),
+        author: "test".into(),
+        tags: Vec::new(),
+        thumbnail_yaw: 0.0,
+        thumbnail_pitch: 0.0,
+        locked_thumbnail: false,
+        block_count: 0,
+        contains_air: false,
+    }
+    .to_nbt();
+    write_named_compound(&mut header_buf, &header_nbt);
+    let header_bytes = header_buf.into_bytes();
+
+    let mut gz = GzEncoder::new(Vec::new(), Compression::best());
+    let chunk = vec![0u8; 1024 * 1024];
+    for _ in 0..17 {
+        gz.write_all(&chunk).unwrap();
+    }
+    let bomb_body = gz.finish().unwrap();
+
+    let mut bp_file = BufWriter::new();
+    bp_file.write_i32(BLUEPRINT_MAGIC);
+    bp_file.write_i32(header_bytes.len() as i32);
+    bp_file.write_bytes(&header_bytes);
+    bp_file.write_i32(0); // empty thumbnail
+    bp_file.write_i32(bomb_body.len() as i32);
+    bp_file.write_bytes(&bomb_body);
+    let err = decode_bp_file(bp_file.as_slice(), |_, _| Some(0), 0, 0, 131_072).unwrap_err();
+    assert!(matches!(
+        err,
+        ProtocolError::LimitExceeded {
+            what: "blueprint_body_gzip",
+            ..
+        }
+    ));
+
+    // 2. Huge NBT array length (0x4000_0000) is rejected cleanly without overflow wrap
+    let mut evil_nbt = BufWriter::new();
+    evil_nbt.write_u8(10); // root compound
+    evil_nbt.write_u8(11); // TAG_IntArray
+    evil_nbt.write_u16(1);
+    evil_nbt.write_bytes(b"x");
+    evil_nbt.write_i32(0x4000_0000);
+    let mut r = BufReader::new(evil_nbt.as_slice());
+    assert!(matches!(
+        read_unnamed_compound(&mut r, 131_072),
+        Err(ProtocolError::LimitExceeded {
+            what: "nbt_bytes",
+            ..
+        })
+    ));
+
+    // 3. write_nbt_string truncates on UTF-8 char boundary (> 65535 bytes with 4-byte emoji)
+    let mut long_str = "a".repeat(65_534);
+    long_str.push('🦀');
+    let mut c = NbtCompound::new();
+    c.insert("s", NbtTag::String(long_str));
+    let mut w = BufWriter::new();
+    write_unnamed_compound(&mut w, Some(&c));
+    let mut r = BufReader::new(w.as_slice());
+    let decoded = read_unnamed_compound(&mut r, 256 * 1024).unwrap().unwrap();
+    assert_eq!(decoded.get_str("s").unwrap().len(), 65_534);
+
+    // 4. Invalid regexes fail closed for both whitelist and blacklist
+    let bad_wl = CompiledConfig::compile(AxiomConfig {
+        whitelist_world_regex: vec!["[unclosed".into()],
+        ..Default::default()
+    });
+    assert!(!bad_wl.is_world_allowed("overworld"));
+    let bad_bl = CompiledConfig::compile(AxiomConfig {
+        blacklist_world_regex: vec!["(unclosed".into()],
+        ..Default::default()
+    });
+    assert!(!bad_bl.is_world_allowed("overworld"));
+
+    // 5. Re-allowed child under denied parent when OP/has_all is true
+    let mut explicit = HashMap::new();
+    explicit.insert(AxiomPermission::Entity, false);
+    explicit.insert(AxiomPermission::EntitySpawn, true);
+    let snap = build_restriction_snapshot(&explicit, true, 256);
+    assert!(snap.allowed.contains(&"axiom.all".to_owned()));
+    assert!(snap.allowed.contains(&"axiom.entity.spawn".to_owned()));
+    assert!(snap.denied.contains(&"axiom.entity.*".to_owned()));
+
+    // 6. Rate limiter handles extreme usize values without wrap/panic
+    let mut rl = DispatchRateLimiter::new(10);
+    assert!(!rl.try_consume(usize::MAX));
+    assert_eq!(rl.available_sections(), 10);
+
+    // 7. Tunnel overflow reports combined length rather than just last fragment length
+    let mut ta = TunnelAssembler::new();
+    let mut frag1 = vec![TUNNEL_BUFFER_FLAG_FIRST];
+    frag1.extend_from_slice(&[0u8; 3000]);
+    assert!(ta.push_fragment(&frag1, 1024).unwrap().is_none());
+    let mut frag2 = vec![TUNNEL_BUFFER_FLAG_LAST];
+    frag2.extend_from_slice(&[0u8; 3000]);
+    let err = ta.push_fragment(&frag2, 1024).unwrap_err();
+    assert!(matches!(
+        err,
+        ProtocolError::LimitExceeded {
+            what: "tunnel_buffer",
+            count: 6000,
+            ..
+        }
+    ));
+
+    // 8. WorldAnnotations sync budget prevents exceeding 1 MiB S2C payload limit
+    let mut store = WorldAnnotations::new();
+    let big_offsets = vec![0u8; 200_000];
+    let actions: Vec<_> = (0u64..10)
+        .map(|i| AnnotationUpdateAction::Create {
+            uuid: Uuid::from_u64_pair(0, i + 1),
+            data: AnnotationData::Line {
+                x: 0,
+                y: 0,
+                z: 0,
+                line_width: 1.0,
+                colour: 0x00FF_0000,
+                offsets: big_offsets.clone(),
+            },
+        })
+        .collect();
+    assert!(store.apply(&actions));
+    assert!(store.encode_full_sync().len() <= 900_000);
+    assert!(store.len() < 10);
 }

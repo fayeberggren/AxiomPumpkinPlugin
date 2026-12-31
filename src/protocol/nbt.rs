@@ -1,6 +1,6 @@
 use super::{BufReader, BufWriter, ProtoResult, ProtocolError};
 
-const MAX_NBT_DEPTH: usize = 512;
+const MAX_NBT_DEPTH: usize = 128;
 
 /// Java Edition binary NBT tag value.
 #[derive(Debug, Clone, PartialEq)]
@@ -73,15 +73,6 @@ impl NbtTag {
         }
     }
 
-    pub fn as_f64(&self) -> Option<f64> {
-        match self {
-            Self::Double(v) => Some(*v),
-            Self::Float(v) => Some(f64::from(*v)),
-            Self::Int(v) => Some(f64::from(*v)),
-            _ => None,
-        }
-    }
-
     pub fn as_compound(&self) -> Option<&NbtCompound> {
         match self {
             Self::Compound(c) => Some(c),
@@ -89,21 +80,7 @@ impl NbtTag {
         }
     }
 
-    pub fn as_compound_mut(&mut self) -> Option<&mut NbtCompound> {
-        match self {
-            Self::Compound(c) => Some(c),
-            _ => None,
-        }
-    }
-
     pub fn as_list(&self) -> Option<&[NbtTag]> {
-        match self {
-            Self::List(l) => Some(l),
-            _ => None,
-        }
-    }
-
-    pub fn as_list_mut(&mut self) -> Option<&mut Vec<NbtTag>> {
         match self {
             Self::List(l) => Some(l),
             _ => None,
@@ -243,10 +220,12 @@ fn read_nbt_string(reader: &mut BufReader<'_>, acc: &mut Accounter) -> ProtoResu
 }
 
 fn write_nbt_string(writer: &mut BufWriter, s: &str) {
-    let bytes = s.as_bytes();
-    let len = bytes.len().min(usize::from(u16::MAX));
+    let mut len = s.len().min(usize::from(u16::MAX));
+    while !s.is_char_boundary(len) {
+        len -= 1;
+    }
     writer.write_u16(len as u16);
-    writer.write_bytes(&bytes[..len]);
+    writer.write_bytes(&s.as_bytes()[..len]);
 }
 
 /// Reads an NBT compound payload (terminated by TAG_End `0x00`).
@@ -273,6 +252,21 @@ fn read_compound_body(
         compound.insert(name, value);
     }
     Ok(compound)
+}
+
+fn read_nbt_array_len(
+    reader: &mut BufReader<'_>,
+    acc: &mut Accounter,
+    elem_bytes: usize,
+    what: &str,
+) -> ProtoResult<usize> {
+    let len = reader.read_i32()?;
+    if len < 0 {
+        return Err(ProtocolError::InvalidData(format!("negative NBT {what}")));
+    }
+    let len = len as usize;
+    acc.account(24usize.saturating_add(len.saturating_mul(elem_bytes)))?;
+    Ok(len)
 }
 
 /// Reads a single NBT tag payload given its numeric tag ID.
@@ -310,12 +304,7 @@ fn read_tag_payload(
             Ok(NbtTag::Double(reader.read_f64()?))
         }
         7 => {
-            let len = reader.read_i32()?;
-            if len < 0 {
-                return Err(ProtocolError::InvalidData("negative NBT byte array".into()));
-            }
-            let len = len as usize;
-            acc.account(24 + len)?;
+            let len = read_nbt_array_len(reader, acc, 1, "byte array")?;
             let bytes = reader.read_bytes(len)?;
             Ok(NbtTag::ByteArray(bytes.iter().map(|&b| b as i8).collect()))
         }
@@ -339,7 +328,7 @@ fn read_tag_payload(
                     "non-empty NBT list with TAG_End element type".into(),
                 ));
             }
-            acc.account(37 + len.saturating_mul(4))?;
+            acc.account(37usize.saturating_add(len.saturating_mul(4)))?;
             let mut items = Vec::with_capacity(len.min(256));
             for _ in 0..len {
                 items.push(read_tag_payload(reader, elem_type, acc, depth + 1)?);
@@ -348,12 +337,7 @@ fn read_tag_payload(
         }
         10 => Ok(NbtTag::Compound(read_compound_body(reader, acc, depth)?)),
         11 => {
-            let len = reader.read_i32()?;
-            if len < 0 {
-                return Err(ProtocolError::InvalidData("negative NBT int array".into()));
-            }
-            let len = len as usize;
-            acc.account(24 + len.saturating_mul(4))?;
+            let len = read_nbt_array_len(reader, acc, 4, "int array")?;
             let mut out = Vec::with_capacity(len.min(256));
             for _ in 0..len {
                 out.push(reader.read_i32()?);
@@ -361,12 +345,7 @@ fn read_tag_payload(
             Ok(NbtTag::IntArray(out))
         }
         12 => {
-            let len = reader.read_i32()?;
-            if len < 0 {
-                return Err(ProtocolError::InvalidData("negative NBT long array".into()));
-            }
-            let len = len as usize;
-            acc.account(24 + len.saturating_mul(8))?;
+            let len = read_nbt_array_len(reader, acc, 8, "long array")?;
             let mut out = Vec::with_capacity(len.min(256));
             for _ in 0..len {
                 out.push(reader.read_i64()?);
@@ -433,16 +412,14 @@ fn write_tag_payload(writer: &mut BufWriter, tag: &NbtTag) {
     }
 }
 
-/// Reads a **named** root NBT compound (`0x0A` + 2-byte root name + body + `0x00`), matching `NbtIo.read`.
-///
-/// Time complexity: O(b) in the encoded byte length `b`.
-pub fn read_named_compound(
+fn read_root_compound(
     reader: &mut BufReader<'_>,
     max_bytes: usize,
-) -> ProtoResult<NbtCompound> {
+    named: bool,
+) -> ProtoResult<Option<NbtCompound>> {
     let tag_type = reader.read_u8()?;
     if tag_type == 0 {
-        return Ok(NbtCompound::new());
+        return Ok(None);
     }
     if tag_type != 10 {
         return Err(ProtocolError::InvalidData(format!(
@@ -450,8 +427,20 @@ pub fn read_named_compound(
         )));
     }
     let mut acc = Accounter::new(max_bytes);
-    let _root_name = read_nbt_string(reader, &mut acc)?;
-    read_compound_body(reader, &mut acc, 0)
+    if named {
+        let _root_name = read_nbt_string(reader, &mut acc)?;
+    }
+    Ok(Some(read_compound_body(reader, &mut acc, 0)?))
+}
+
+/// Reads a **named** root NBT compound (`0x0A` + 2-byte root name + body + `0x00`), matching `NbtIo.read`.
+///
+/// Time complexity: O(b) in the encoded byte length `b`.
+pub fn read_named_compound(
+    reader: &mut BufReader<'_>,
+    max_bytes: usize,
+) -> ProtoResult<NbtCompound> {
+    Ok(read_root_compound(reader, max_bytes, true)?.unwrap_or_default())
 }
 
 /// Writes a **named** root NBT compound with empty root name (`0x0A 0x00 0x00` + body + `0x00`), matching `NbtIo.write`.
@@ -470,17 +459,7 @@ pub fn read_unnamed_compound(
     reader: &mut BufReader<'_>,
     max_bytes: usize,
 ) -> ProtoResult<Option<NbtCompound>> {
-    let tag_type = reader.read_u8()?;
-    if tag_type == 0 {
-        return Ok(None);
-    }
-    if tag_type != 10 {
-        return Err(ProtocolError::InvalidData(format!(
-            "expected unnamed root NBT compound (10), got {tag_type}"
-        )));
-    }
-    let mut acc = Accounter::new(max_bytes);
-    Ok(Some(read_compound_body(reader, &mut acc, 0)?))
+    read_root_compound(reader, max_bytes, false)
 }
 
 /// Writes an **unnamed** network root NBT compound (MC 1.20.2+: `0x0A` + body + `0x00`, or `0x00` for `None`).
@@ -503,6 +482,13 @@ pub fn write_unnamed_compound(writer: &mut BufWriter, compound: Option<&NbtCompo
 ///
 /// Time complexity: O(n * k) where `n` is the total entries in `delta` and `k` is compound fanout.
 pub fn merge_axiom_nbt(target: &mut NbtCompound, delta: &NbtCompound) {
+    merge_axiom_nbt_depth(target, delta, 0);
+}
+
+fn merge_axiom_nbt_depth(target: &mut NbtCompound, delta: &NbtCompound, depth: usize) {
+    if depth >= MAX_NBT_DEPTH {
+        return;
+    }
     for (key, value) in delta.iter() {
         match value {
             NbtTag::Compound(delta_sub) => {
@@ -513,7 +499,7 @@ pub fn merge_axiom_nbt(target: &mut NbtCompound, delta: &NbtCompound) {
                     cleaned.remove("axiom:modify");
                     target.insert(key.to_owned(), NbtTag::Compound(cleaned));
                 } else if let Some(NbtTag::Compound(target_sub)) = target.get_mut(key) {
-                    merge_axiom_nbt(target_sub, delta_sub);
+                    merge_axiom_nbt_depth(target_sub, delta_sub, depth + 1);
                 } else {
                     target.insert(key.to_owned(), NbtTag::Compound(delta_sub.clone()));
                 }

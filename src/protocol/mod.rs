@@ -7,12 +7,9 @@ use std::fmt;
 
 /// Axiom network API version implemented by this plugin (matches AxiomPaperPlugin 6.0.1+26.4).
 pub const API_VERSION: i32 = 10;
-/// Minecraft Java Edition 26.4.1 network protocol version (matches Pumpkin `sha-d93303e`).
+/// Minecraft Java Edition 26.4.1 network protocol version (matches Pumpkin `0.3.1+26.4.1-26.70`).
 pub const PROTOCOL_VERSION: i32 = 779;
-/// Minecraft Java Edition client protocol versions with identical 26.4/26.4.1 block/biome/entity
-/// registries (`778` = 26.4, `779` = 26.4.1).
-pub const SUPPORTED_PROTOCOL_VERSIONS: [i32; 2] = [778, 779];
-/// Minecraft 26.4.1 world/data version (`WORLD_VERSION = 5141` in Pumpkin `sha-d93303e`).
+/// Minecraft 26.4.1 world/data version (`WORLD_VERSION = 5141` in Pumpkin `0.3.1+26.4.1-26.70`).
 pub const DATA_VERSION: i32 = 5141;
 
 /// Returns whether a client's reported Minecraft protocol version shares Pumpkin `26.4`'s registries.
@@ -82,7 +79,6 @@ pub mod s2c {
     pub const REGISTER_WORLD_PROPERTIES: &str = "axiom:register_world_properties";
     pub const SET_WORLD_PROPERTY: &str = "axiom:set_world_property";
     pub const ACK_WORLD_PROPERTIES: &str = "axiom:ack_world_properties";
-    pub const MARKER_DATA: &str = "axiom:marker_data";
     pub const MARKER_NBT_RESPONSE: &str = "axiom:marker_nbt_response";
     pub const ANNOTATION_UPDATE: &str = "axiom:annotation_update";
     pub const BLUEPRINT_MANIFEST: &str = "axiom:blueprint_manifest";
@@ -153,28 +149,20 @@ impl BlockPos {
     }
 
     pub const fn clamped_for_bounds(self) -> Self {
-        let x = if self.x < -33_554_431 {
-            -33_554_431
-        } else if self.x > 33_554_431 {
-            33_554_431
-        } else {
-            self.x
-        };
-        let z = if self.z < -33_554_431 {
-            -33_554_431
-        } else if self.z > 33_554_431 {
-            33_554_431
-        } else {
-            self.z
-        };
-        let y = if self.y < -2047 {
-            -2047
-        } else if self.y > 2047 {
-            2047
-        } else {
-            self.y
-        };
-        Self { x, y, z }
+        const fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+            if v < lo {
+                lo
+            } else if v > hi {
+                hi
+            } else {
+                v
+            }
+        }
+        Self {
+            x: clamp_i32(self.x, -33_554_431, 33_554_431),
+            y: clamp_i32(self.y, -2047, 2047),
+            z: clamp_i32(self.z, -33_554_431, 33_554_431),
+        }
     }
 }
 
@@ -201,26 +189,6 @@ impl Uuid {
             self.0[15],
         ]);
         (hi, lo)
-    }
-
-    pub const fn to_i32_array(self) -> [i32; 4] {
-        [
-            i32::from_be_bytes([self.0[0], self.0[1], self.0[2], self.0[3]]),
-            i32::from_be_bytes([self.0[4], self.0[5], self.0[6], self.0[7]]),
-            i32::from_be_bytes([self.0[8], self.0[9], self.0[10], self.0[11]]),
-            i32::from_be_bytes([self.0[12], self.0[13], self.0[14], self.0[15]]),
-        ]
-    }
-
-    pub const fn from_i32_array(parts: [i32; 4]) -> Self {
-        let a = parts[0].to_be_bytes();
-        let b = parts[1].to_be_bytes();
-        let c = parts[2].to_be_bytes();
-        let d = parts[3].to_be_bytes();
-        Self([
-            a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], c[0], c[1], c[2], c[3], d[0], d[1],
-            d[2], d[3],
-        ])
     }
 }
 
@@ -343,6 +311,14 @@ impl<'a> BufReader<'a> {
     pub fn read_f32(&mut self) -> ProtoResult<f32> {
         let b = self.read_bytes(4)?;
         Ok(f32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    pub fn read_f32_array<const N: usize>(&mut self) -> ProtoResult<[f32; N]> {
+        let mut out = [0.0; N];
+        for slot in &mut out {
+            *slot = self.read_f32()?;
+        }
+        Ok(out)
     }
 
     pub fn read_f64(&mut self) -> ProtoResult<f64> {
@@ -474,6 +450,10 @@ impl BufWriter {
         self.buf.is_empty()
     }
 
+    pub fn clear(&mut self) {
+        self.buf.clear();
+    }
+
     pub fn as_slice(&self) -> &[u8] {
         &self.buf
     }
@@ -520,6 +500,12 @@ impl BufWriter {
 
     pub fn write_f32(&mut self, v: f32) {
         self.buf.extend_from_slice(&v.to_be_bytes());
+    }
+
+    pub fn write_f32_array(&mut self, vals: &[f32]) {
+        for &v in vals {
+            self.write_f32(v);
+        }
     }
 
     pub fn write_f64(&mut self, v: f64) {

@@ -340,14 +340,6 @@ pub fn encode_s2c_register_world_properties(categories: &[WorldPropertyCategoryS
     w.into_bytes()
 }
 
-pub fn encode_s2c_set_world_property(property_id: &str, data_type_id: i32, data: &[u8]) -> Vec<u8> {
-    let mut w = BufWriter::new();
-    w.write_string(property_id);
-    w.write_varint(data_type_id);
-    w.write_byte_array(data);
-    w.into_bytes()
-}
-
 pub fn encode_s2c_ack_world_properties(update_id: i32) -> Vec<u8> {
     let mut w = BufWriter::with_capacity(5);
     w.write_varint(update_id);
@@ -376,9 +368,6 @@ impl C2sSetWorldProperty {
 // ---------------------------------------------------------------------------
 // Blocks, Buffers & Chunks (C2S + S2C)
 // ---------------------------------------------------------------------------
-
-pub const REASON_REPLACE_MODE: i32 = 1;
-pub const REASON_ANGEL: i32 = 128;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct C2sSetBlock {
@@ -465,6 +454,28 @@ pub struct C2sSetBuffer {
 
 pub const MAX_BUFFER_SECTIONS_PER_PACKET: usize = 4096;
 
+fn read_sections_until_sentinel<T>(
+    reader: &mut BufReader<'_>,
+    what: &'static str,
+    mut read_section: impl FnMut(&mut BufReader<'_>, BlockPos) -> ProtoResult<T>,
+) -> ProtoResult<Vec<T>> {
+    let mut sections = Vec::new();
+    loop {
+        let raw_pos = reader.read_i64()?;
+        if raw_pos == MIN_POSITION_LONG {
+            return Ok(sections);
+        }
+        if sections.len() >= MAX_BUFFER_SECTIONS_PER_PACKET {
+            return Err(ProtocolError::LimitExceeded {
+                what,
+                count: sections.len() + 1,
+                max: MAX_BUFFER_SECTIONS_PER_PACKET,
+            });
+        }
+        sections.push(read_section(reader, BlockPos::from_long(raw_pos))?);
+    }
+}
+
 impl C2sSetBuffer {
     /// Decodes `axiom:set_buffer` (`BlockBuffer` or `BiomeBuffer`).
     ///
@@ -480,34 +491,22 @@ impl C2sSetBuffer {
 
         let payload = match buffer_type {
             0 => {
-                let mut sections = Vec::new();
-                loop {
-                    let raw_pos = reader.read_i64()?;
-                    if raw_pos == MIN_POSITION_LONG {
-                        break;
-                    }
-                    if sections.len() >= MAX_BUFFER_SECTIONS_PER_PACKET {
-                        return Err(ProtocolError::LimitExceeded {
-                            what: "block_buffer_sections",
-                            count: sections.len() + 1,
-                            max: MAX_BUFFER_SECTIONS_PER_PACKET,
-                        });
-                    }
-                    let section_pos = BlockPos::from_long(raw_pos);
-                    let states = PalettedSection::read_blocks(reader, max_block_state_id)?;
-                    let be_count = reader.read_varint_usize("block_entities", 4096)?;
-                    let mut block_entities = Vec::with_capacity(be_count.min(64));
-                    for _ in 0..be_count {
-                        let offset = reader.read_i16()? as u16;
-                        let be = CompressedBlockEntity::read(reader, max_compressed_be_bytes)?;
-                        block_entities.push((offset, be));
-                    }
-                    sections.push(BlockBufferSection {
-                        section_pos,
-                        states,
-                        block_entities,
-                    });
-                }
+                let sections =
+                    read_sections_until_sentinel(reader, "block_buffer_sections", |r, pos| {
+                        let states = PalettedSection::read_blocks(r, max_block_state_id)?;
+                        let be_count = r.read_varint_usize("block_entities", 4096)?;
+                        let mut block_entities = Vec::with_capacity(be_count.min(64));
+                        for _ in 0..be_count {
+                            let offset = r.read_i16()? as u16;
+                            let be = CompressedBlockEntity::read(r, max_compressed_be_bytes)?;
+                            block_entities.push((offset, be));
+                        }
+                        Ok(BlockBufferSection {
+                            section_pos: pos,
+                            states,
+                            block_entities,
+                        })
+                    })?;
                 BufferPayload::Blocks(sections)
             }
             1 => {
@@ -517,27 +516,16 @@ impl C2sSetBuffer {
                     palette.push(reader.read_string(32_767)?);
                 }
                 let default_value = reader.read_u8()?;
-                let mut sections = Vec::new();
-                loop {
-                    let raw_pos = reader.read_i64()?;
-                    if raw_pos == MIN_POSITION_LONG {
-                        break;
-                    }
-                    if sections.len() >= MAX_BUFFER_SECTIONS_PER_PACKET {
-                        return Err(ProtocolError::LimitExceeded {
-                            what: "biome_buffer_sections",
-                            count: sections.len() + 1,
-                            max: MAX_BUFFER_SECTIONS_PER_PACKET,
-                        });
-                    }
-                    let bytes = reader.read_bytes(4096)?;
-                    let mut arr = Box::new([0u8; 4096]);
-                    arr.copy_from_slice(bytes);
-                    sections.push(BiomeBufferSection {
-                        section_pos: BlockPos::from_long(raw_pos),
-                        values: arr,
-                    });
-                }
+                let sections =
+                    read_sections_until_sentinel(reader, "biome_buffer_sections", |r, pos| {
+                        let bytes = r.read_bytes(4096)?;
+                        let mut arr = Box::new([0u8; 4096]);
+                        arr.copy_from_slice(bytes);
+                        Ok(BiomeBufferSection {
+                            section_pos: pos,
+                            values: arr,
+                        })
+                    })?;
                 BufferPayload::Biomes {
                     palette,
                     default_value,
@@ -636,9 +624,10 @@ pub fn encode_s2c_chunk_responses(
 
         // Chunk sections (only if all block entities are already flushed)
         if be_idx == block_entities.len() {
+            let mut sec_buf = BufWriter::new();
             while sec_idx < sections.len() {
                 let (pos, ref opt_sec) = sections[sec_idx];
-                let mut sec_buf = BufWriter::new();
+                sec_buf.clear();
                 sec_buf.write_block_pos(pos);
                 match opt_sec {
                     Some(sec) => {
@@ -647,11 +636,10 @@ pub fn encode_s2c_chunk_responses(
                     }
                     None => sec_buf.write_bool(false),
                 }
-                let encoded = sec_buf.into_bytes();
-                if wrote_any && w.len() + encoded.len() + 9 > max_packet_bytes {
+                if wrote_any && w.len() + sec_buf.len() + 9 > max_packet_bytes {
                     break;
                 }
-                w.write_bytes(&encoded);
+                w.write_bytes(sec_buf.as_slice());
                 sec_idx += 1;
                 wrote_any = true;
             }
@@ -748,46 +736,39 @@ pub fn encode_s2c_entity_responses(
     entities: &[(Uuid, NbtCompound)],
     max_packet_bytes: usize,
 ) -> Vec<Vec<u8>> {
-    if entities.is_empty() {
-        let mut w = BufWriter::with_capacity(10);
+    let flush_batch = |finished: bool, count: usize, entries: &[u8]| -> Vec<u8> {
+        let mut w = BufWriter::with_capacity(14 + entries.len());
         w.write_i64(request_id);
-        w.write_bool(true);
-        w.write_varint(0);
-        return vec![w.into_bytes()];
-    }
+        w.write_bool(finished);
+        w.write_varint(count as i32);
+        w.write_bytes(entries);
+        w.into_bytes()
+    };
 
-    let mut encoded_items: Vec<(Uuid, Vec<u8>)> = Vec::with_capacity(entities.len());
-    for (uuid, nbt) in entities {
-        let mut b = BufWriter::new();
-        write_unnamed_compound(&mut b, Some(nbt));
-        encoded_items.push((*uuid, b.into_bytes()));
+    if entities.is_empty() {
+        return vec![flush_batch(true, 0, &[])];
     }
 
     let mut packets = Vec::new();
-    let mut idx = 0usize;
-    while idx < encoded_items.len() {
-        let mut batch_end = idx;
-        let mut size = 14usize; // request_id(8) + finished(1) + varint count(<=5)
-        while batch_end < encoded_items.len() {
-            let entry_size = 16 + encoded_items[batch_end].1.len();
-            if batch_end > idx && size + entry_size > max_packet_bytes {
-                break;
-            }
-            size += entry_size;
-            batch_end += 1;
+    let mut batch_buf = BufWriter::new();
+    let mut nbt_buf = BufWriter::new();
+    let mut batch_count = 0usize;
+
+    for (uuid, nbt) in entities {
+        nbt_buf.clear();
+        write_unnamed_compound(&mut nbt_buf, Some(nbt));
+        let entry_size = 16 + nbt_buf.len();
+        if batch_count > 0 && 14 + batch_buf.len() + entry_size > max_packet_bytes {
+            packets.push(flush_batch(false, batch_count, batch_buf.as_slice()));
+            batch_buf.clear();
+            batch_count = 0;
         }
-        let finished = batch_end == encoded_items.len();
-        let mut w = BufWriter::with_capacity(size);
-        w.write_i64(request_id);
-        w.write_bool(finished);
-        w.write_varint((batch_end - idx) as i32);
-        for (uuid, nbt_bytes) in &encoded_items[idx..batch_end] {
-            w.write_uuid(*uuid);
-            w.write_bytes(nbt_bytes);
-        }
-        packets.push(w.into_bytes());
-        idx = batch_end;
+        batch_buf.write_uuid(*uuid);
+        batch_buf.write_bytes(nbt_buf.as_slice());
+        batch_count += 1;
     }
+
+    packets.push(flush_batch(true, batch_count, batch_buf.as_slice()));
     packets
 }
 

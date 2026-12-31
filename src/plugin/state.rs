@@ -1,10 +1,14 @@
 use std::collections::HashMap;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
+
+pub const MAX_BLUEPRINT_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_ANNOTATION_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_BLUEPRINT_SCAN_DEPTH: usize = 16;
 
 use pumpkin_plugin_api::{
     GameRule, GameRuleValue, Player, World,
-    host::permission::PermissionLevel,
     host::uuid::Uuid as WitUuid,
     host::world::{get_block_state_count, resolve_block_state},
 };
@@ -73,15 +77,18 @@ pub struct PluginState {
     pub max_block_state_id: usize,
 }
 
+pub fn resolve_block_state_any(name: &str, props: &[(String, String)]) -> Option<u16> {
+    let bare = name.strip_prefix("minecraft:").unwrap_or(name);
+    resolve_block_state(bare, props).or_else(|| resolve_block_state(name, props))
+}
+
 impl PluginState {
     pub fn init(data_folder: PathBuf) -> Self {
         let config = load_or_create_config(&data_folder);
-        let void_air_state_id = resolve_block_state("void_air", &[])
-            .or_else(|| resolve_block_state("minecraft:void_air", &[]))
+        let void_air_state_id = resolve_block_state_any("void_air", &[])
             .map(u32::from)
             .unwrap_or(0);
-        let structure_void_state_id = resolve_block_state("structure_void", &[])
-            .or_else(|| resolve_block_state("minecraft:structure_void", &[]))
+        let structure_void_state_id = resolve_block_state_any("structure_void", &[])
             .map(u32::from)
             .unwrap_or(void_air_state_id);
         let max_block_state_id = (get_block_state_count() as usize).max(1);
@@ -128,35 +135,36 @@ impl PluginState {
     }
 
     pub fn get_or_load_annotations(&mut self, world_name: &str) -> &mut WorldAnnotations {
-        if !self.annotations.contains_key(world_name) {
-            let loaded = load_world_annotations(&self.data_folder, world_name);
-            self.annotations.insert(world_name.to_owned(), loaded);
-        }
+        let data_folder = &self.data_folder;
         self.annotations
-            .get_mut(world_name)
-            .expect("annotation entry just inserted")
-    }
-
-    pub fn save_world_annotations(&self, world_name: &str) {
-        if let Some(store) = self.annotations.get(world_name) {
-            save_world_annotations(&self.data_folder, world_name, store);
-        }
+            .entry(world_name.to_owned())
+            .or_insert_with(|| load_world_annotations(data_folder, world_name))
     }
 }
 
 pub fn load_or_create_config(data_folder: &Path) -> CompiledConfig {
     let config_path = data_folder.join("config.toml");
-    if let Ok(content) = fs::read_to_string(&config_path) {
-        match CompiledConfig::from_toml(&content) {
+    match fs::read_to_string(&config_path) {
+        Ok(content) => match CompiledConfig::from_toml(&content) {
             Ok(cfg) => return cfg,
             Err(err) => {
                 tracing::warn!(
-                    "Failed to parse {}: {err}; falling back to defaults",
+                    "Failed to parse {}: {err}; using defaults without overwriting file",
                     config_path.display()
                 );
+                return CompiledConfig::compile(AxiomConfig::default());
             }
+        },
+        Err(err) if err.kind() != io::ErrorKind::NotFound => {
+            tracing::warn!(
+                "Failed to read {}: {err}; using defaults",
+                config_path.display()
+            );
+            return CompiledConfig::compile(AxiomConfig::default());
         }
+        Err(_) => {}
     }
+
     let compiled = CompiledConfig::compile(AxiomConfig::default());
     let _ = fs::create_dir_all(data_folder);
     if let Ok(rendered) = compiled.to_toml_pretty()
@@ -183,6 +191,17 @@ fn annotations_file_path(data_folder: &Path, world_name: &str) -> PathBuf {
 
 fn load_world_annotations(data_folder: &Path, world_name: &str) -> WorldAnnotations {
     let path = annotations_file_path(data_folder, world_name);
+    let Ok(meta) = fs::metadata(&path) else {
+        return WorldAnnotations::new();
+    };
+    if meta.len() > MAX_ANNOTATION_FILE_BYTES {
+        tracing::warn!(
+            "Skipping oversized annotation file {} ({} bytes)",
+            path.display(),
+            meta.len()
+        );
+        return WorldAnnotations::new();
+    }
     let Ok(bytes) = fs::read(&path) else {
         return WorldAnnotations::new();
     };
@@ -195,12 +214,12 @@ fn load_world_annotations(data_folder: &Path, world_name: &str) -> WorldAnnotati
     }
 }
 
-fn save_world_annotations(data_folder: &Path, world_name: &str, store: &WorldAnnotations) {
+pub fn save_world_annotations_bytes(data_folder: &Path, world_name: &str, bytes: &[u8]) {
     let path = annotations_file_path(data_folder, world_name);
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    if let Err(err) = fs::write(&path, store.save_bytes()) {
+    if let Err(err) = fs::write(&path, bytes) {
         tracing::warn!("Failed to save annotations to {}: {err}", path.display());
     }
 }
@@ -212,12 +231,11 @@ pub async fn send_payload(player: &Player, channel: &str, data: Vec<u8>) {
     }
 }
 
-/// Checks whether a player is treated as an operator for Axiom permissions (OP level >= 2).
-pub fn is_player_op(player: &Player) -> bool {
-    !matches!(
-        player.get_permission_level(),
-        PermissionLevel::Zero | PermissionLevel::One
-    )
+fn explicit_perm(player: &Player, perm: AxiomPermission) -> Option<bool> {
+    let namespaced = perm.pumpkin_node();
+    player
+        .has_permission_set(&namespaced)
+        .or_else(|| player.has_permission_set(perm.node()))
 }
 
 /// Evaluates whether a player has a given [`AxiomPermission`] via Pumpkin's permission system.
@@ -230,43 +248,31 @@ pub fn is_player_op(player: &Player) -> bool {
 pub async fn player_has_axiom_perm(player: &Player, perm: AxiomPermission) -> bool {
     let mut cur = Some(perm);
     while let Some(p) = cur {
-        let namespaced = p.pumpkin_node();
-        if let Some(explicit) = player
-            .has_permission_set(&namespaced)
-            .or_else(|| player.has_permission_set(p.node()))
-        {
+        if let Some(explicit) = explicit_perm(player, p) {
             return explicit;
         }
         cur = p.parent();
     }
-    let all_ns = AxiomPermission::All.pumpkin_node();
-    if let Some(all) = player
-        .has_permission_set(&all_ns)
-        .or_else(|| player.has_permission_set(AxiomPermission::All.node()))
-    {
+    if let Some(all) = explicit_perm(player, AxiomPermission::All) {
         return all;
     }
     player.has_permission(perm.pumpkin_node()).await
 }
 
-/// Computes the player's current [`RestrictionSnapshot`] from explicit permission overrides + OP.
+/// Computes the player's current [`RestrictionSnapshot`] via Pumpkin's permission system
+/// (explicit overrides, external permission-plugin hooks, and OP defaults).
 ///
 /// Time complexity: O(P) in the number of Axiom permissions `P` (96).
-pub fn compute_player_restrictions(
+pub async fn compute_player_restrictions(
     player: &Player,
     infinite_reach_limit: i32,
 ) -> RestrictionSnapshot {
-    let mut explicit = HashMap::new();
+    let mut effective = HashMap::with_capacity(AxiomPermission::ALL_VARIANTS.len());
     for &perm in AxiomPermission::ALL_VARIANTS {
-        let namespaced = perm.pumpkin_node();
-        if let Some(val) = player
-            .has_permission_set(&namespaced)
-            .or_else(|| player.has_permission_set(perm.node()))
-        {
-            explicit.insert(perm, val);
-        }
+        let val = player_has_axiom_perm(player, perm).await;
+        effective.insert(perm, val);
     }
-    build_restriction_snapshot(&explicit, is_player_op(player), infinite_reach_limit)
+    build_restriction_snapshot(&effective, false, infinite_reach_limit)
 }
 
 /// Builds the default Time + Weather world property categories for `world`.
@@ -350,7 +356,7 @@ pub fn scan_blueprint_manifest(
 ) -> Vec<(String, BlueprintHeader, Vec<u8>)> {
     let root = data_folder.join("blueprints");
     let mut entries = Vec::new();
-    collect_blueprints(&root, &root, max_nbt_bytes, &mut entries);
+    collect_blueprints(&root, &root, 0, max_nbt_bytes, &mut entries);
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     entries
 }
@@ -358,17 +364,30 @@ pub fn scan_blueprint_manifest(
 fn collect_blueprints(
     root: &Path,
     dir: &Path,
+    depth: usize,
     max_nbt_bytes: usize,
     out: &mut Vec<(String, BlueprintHeader, Vec<u8>)>,
 ) {
+    if depth >= MAX_BLUEPRINT_SCAN_DEPTH {
+        return;
+    }
     let Ok(read_dir) = fs::read_dir(dir) else {
         return;
     };
     for entry in read_dir.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
         let path = entry.path();
-        if path.is_dir() {
-            collect_blueprints(root, &path, max_nbt_bytes, out);
-        } else if path.extension().and_then(|e| e.to_str()) == Some("bp") {
+        if file_type.is_dir() {
+            collect_blueprints(root, &path, depth + 1, max_nbt_bytes, out);
+        } else if file_type.is_file() && path.extension().and_then(|e| e.to_str()) == Some("bp") {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.len() > MAX_BLUEPRINT_FILE_BYTES {
+                continue;
+            }
             let Ok(rel) = path.strip_prefix(root) else {
                 continue;
             };
@@ -383,10 +402,15 @@ fn collect_blueprints(
     }
 }
 
+/// Scans `data_folder/blueprints` once and encodes the multipart S2C manifest packets.
+pub fn build_blueprint_manifest_packets(data_folder: &Path, max_nbt_bytes: usize) -> Vec<Vec<u8>> {
+    let entries = scan_blueprint_manifest(data_folder, max_nbt_bytes);
+    encode_s2c_blueprint_manifest(&entries)
+}
+
 /// Sends the blueprint manifest packets to `player`.
 pub async fn send_blueprint_manifest(player: &Player, data_folder: &Path, max_nbt_bytes: usize) {
-    let entries = scan_blueprint_manifest(data_folder, max_nbt_bytes);
-    for pkt in encode_s2c_blueprint_manifest(&entries) {
+    for pkt in build_blueprint_manifest_packets(data_folder, max_nbt_bytes) {
         send_payload(player, s2c::BLUEPRINT_MANIFEST, pkt).await;
     }
 }
@@ -401,10 +425,19 @@ pub async fn send_server_heightmaps(player: &Player, data_folder: &Path) {
     };
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     for entry in read_dir.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
             continue;
         }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.len() == 0 || meta.len() > MAX_HEIGHTMAP_BYTES as u64 {
+            continue;
+        }
+        let path = entry.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };

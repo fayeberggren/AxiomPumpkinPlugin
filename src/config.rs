@@ -94,6 +94,8 @@ impl Default for AxiomConfig {
 #[derive(Debug)]
 pub struct CompiledConfig {
     pub raw: AxiomConfig,
+    has_whitelist: bool,
+    invalid_blacklist: bool,
     whitelist_worlds: Vec<Regex>,
     blacklist_worlds: Vec<Regex>,
     whitelist_entities: HashSet<String>,
@@ -104,26 +106,38 @@ pub struct CompiledConfig {
 impl CompiledConfig {
     /// Compiles regexes and normalised lookup sets from `raw`.
     ///
+    /// Invalid regex entries fail closed: a non-empty `whitelist_world_regex` with no valid
+    /// patterns rejects all worlds, and any invalid `blacklist_world_regex` blocks all worlds.
+    ///
     /// Time complexity: O(w + e + b) in world regexes `w`, entity filters `e`, and disallowed blocks `b`.
     pub fn compile(raw: AxiomConfig) -> Self {
-        let compile_regexes = |patterns: &[String]| -> Vec<Regex> {
-            patterns
-                .iter()
-                .filter_map(|p| Regex::new(p).ok())
-                .collect()
-        };
+        let mut whitelist_worlds = Vec::with_capacity(raw.whitelist_world_regex.len());
+        for pattern in &raw.whitelist_world_regex {
+            if let Ok(re) = Regex::new(pattern) {
+                whitelist_worlds.push(re);
+            }
+        }
+        let mut blacklist_worlds = Vec::with_capacity(raw.blacklist_world_regex.len());
+        let mut invalid_blacklist = false;
+        for pattern in &raw.blacklist_world_regex {
+            match Regex::new(pattern) {
+                Ok(re) => blacklist_worlds.push(re),
+                Err(_) => invalid_blacklist = true,
+            }
+        }
         let collect_ids = |ids: &[String]| -> HashSet<String> {
             ids.iter().map(|s| normalize_namespaced(s)).collect()
         };
 
-        let whitelist_worlds = compile_regexes(&raw.whitelist_world_regex);
-        let blacklist_worlds = compile_regexes(&raw.blacklist_world_regex);
+        let has_whitelist = !raw.whitelist_world_regex.is_empty();
         let whitelist_entities = collect_ids(&raw.whitelist_entities);
         let blacklist_entities = collect_ids(&raw.blacklist_entities);
         let disallowed_blocks = collect_ids(&raw.disallowed_blocks);
 
         Self {
             raw,
+            has_whitelist,
+            invalid_blacklist,
             whitelist_worlds,
             blacklist_worlds,
             whitelist_entities,
@@ -139,6 +153,25 @@ impl CompiledConfig {
 
     pub fn to_toml_pretty(&self) -> Result<String, basic_toml::Error> {
         basic_toml::to_string(&self.raw)
+    }
+
+    pub const fn effective_tunnel_split_size(&self) -> i32 {
+        let s = self.raw.tunnel_split_size;
+        if s < 1024 {
+            1024
+        } else if s > 1_000_000 {
+            1_000_000
+        } else {
+            s
+        }
+    }
+
+    pub const fn effective_max_tunnel_packet_size(&self) -> i32 {
+        if self.raw.maximum_tunnel_packet_size < 1024 {
+            1024
+        } else {
+            self.raw.maximum_tunnel_packet_size
+        }
     }
 
     pub const fn collection_read_limit(&self) -> usize {
@@ -169,9 +202,10 @@ impl CompiledConfig {
     ///
     /// Time complexity: O(w * m) in regex count `w` and world name length `m`.
     pub fn is_world_allowed(&self, world_name: &str) -> bool {
-        if !self.whitelist_worlds.is_empty()
-            && !self.whitelist_worlds.iter().any(|r| r.is_match(world_name))
-        {
+        if self.invalid_blacklist {
+            return false;
+        }
+        if self.has_whitelist && !self.whitelist_worlds.iter().any(|r| r.is_match(world_name)) {
             return false;
         }
         !self.blacklist_worlds.iter().any(|r| r.is_match(world_name))

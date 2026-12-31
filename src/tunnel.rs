@@ -27,7 +27,7 @@ impl TunnelAssembler {
 
     pub fn reset(&mut self) {
         self.in_progress = false;
-        self.buffer.clear();
+        self.buffer = Vec::new();
     }
 
     /// Consumes one `axiom:tunnel` fragment and returns the decoded inner packet when `LAST` arrives.
@@ -59,11 +59,12 @@ impl TunnelAssembler {
 
         // Allow modest header overhead above max_packet_size for the outer inner-header wrapper.
         let max_assembled = max_packet_size.saturating_add(4096);
-        if self.buffer.len().saturating_add(body.len()) > max_assembled {
+        let new_len = self.buffer.len().saturating_add(body.len());
+        if new_len > max_assembled {
             self.reset();
             return Err(ProtocolError::LimitExceeded {
                 what: "tunnel_buffer",
-                count: self.buffer.len().saturating_add(body.len()),
+                count: new_len,
                 max: max_assembled,
             });
         }

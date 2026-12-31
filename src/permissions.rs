@@ -1,375 +1,147 @@
 use std::collections::HashMap;
 
-/// Complete Axiom permission tree matching `Moulberry/AxiomPaperPlugin`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum AxiomPermission {
-    All,
+macro_rules! define_permissions {
+    ($($variant:ident => $parent:expr, $node:literal;)*) => {
+        /// Complete Axiom permission tree matching `Moulberry/AxiomPaperPlugin`.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        #[repr(u8)]
+        pub enum AxiomPermission {
+            $($variant,)*
+        }
+
+        impl AxiomPermission {
+            pub const ALL_VARIANTS: &'static [Self] = &[$(Self::$variant),*];
+            const PARENTS: &'static [Option<Self>] = &[$($parent),*];
+            const NODES: &'static [&'static str] = &[$($node),*];
+
+            pub const fn parent(self) -> Option<Self> {
+                Self::PARENTS[self as usize]
+            }
+
+            pub const fn node(self) -> &'static str {
+                Self::NODES[self as usize]
+            }
+        }
+    };
+}
+
+use AxiomPermission as P;
+
+define_permissions! {
+    All => None, "axiom.all";
 
     // Non-default permissions
-    Entity,
-    EntitySpawn,
-    EntityManipulate,
-    EntityDelete,
-    EntityRequestData,
+    Entity => None, "axiom.entity.*";
+    EntitySpawn => Some(P::Entity), "axiom.entity.spawn";
+    EntityManipulate => Some(P::Entity), "axiom.entity.manipulate";
+    EntityDelete => Some(P::Entity), "axiom.entity.delete";
+    EntityRequestData => Some(P::Entity), "axiom.entity.request_data";
 
-    Blueprint,
-    BlueprintUpload,
-    BlueprintRequest,
-    BlueprintManifest,
+    Blueprint => None, "axiom.blueprint.*";
+    BlueprintUpload => Some(P::Blueprint), "axiom.blueprint.upload";
+    BlueprintRequest => Some(P::Blueprint), "axiom.blueprint.request";
+    BlueprintManifest => Some(P::Blueprint), "axiom.blueprint.manifest";
 
-    Annotation,
-    AnnotationCreate,
-    AnnotationClearAll,
+    Annotation => None, "axiom.annotation.*";
+    AnnotationCreate => Some(P::Annotation), "axiom.annotation.create";
+    AnnotationClearAll => Some(P::Annotation), "axiom.annotation.clear_all";
 
-    BuildDangerous,
-    BuildDangerousTick,
+    BuildDangerous => None, "axiom.build_dangerous.*";
+    BuildDangerousTick => Some(P::BuildDangerous), "axiom.build_dangerous.tick";
 
     // Default permissions
-    Default,
+    Default => None, "axiom.default";
 
-    Use,
-    AllowCopyingOtherPlots,
-    CanImportBlocks,
-    CanExportBlocks,
+    Use => Some(P::Default), "axiom.use";
+    AllowCopyingOtherPlots => Some(P::Default), "axiom.allow_copying_other_plots";
+    CanImportBlocks => Some(P::Default), "axiom.can_import_blocks";
+    CanExportBlocks => Some(P::Default), "axiom.can_export_blocks";
 
-    Chunk,
-    ChunkRequest,
-    ChunkRequestBlockEntity,
+    Chunk => Some(P::Default), "axiom.chunk.*";
+    ChunkRequest => Some(P::Chunk), "axiom.chunk.request";
+    ChunkRequestBlockEntity => Some(P::Chunk), "axiom.chunk.request_block_entity";
 
-    Build,
-    BuildPlace,
-    BuildSection,
-    BuildNbt,
+    Build => Some(P::Default), "axiom.build.*";
+    BuildPlace => Some(P::Build), "axiom.build.place";
+    BuildSection => Some(P::Build), "axiom.build.section";
+    BuildNbt => Some(P::Build), "axiom.build.nbt";
 
-    Editor,
-    EditorUse,
-    EditorViews,
+    Editor => Some(P::Default), "axiom.editor.*";
+    EditorUse => Some(P::Editor), "axiom.editor.use";
+    EditorViews => Some(P::Editor), "axiom.editor.views";
 
-    Player,
-    PlayerBypassMovementRestrictions,
-    PlayerSpeed,
-    PlayerTeleport,
-    PlayerGamemode,
-    PlayerGamemodeSurvival,
-    PlayerGamemodeCreative,
-    PlayerGamemodeSpectator,
-    PlayerGamemodeAdventure,
-    PlayerHotbar,
-    PlayerSetNoPhysicalTrigger,
+    Player => Some(P::Default), "axiom.player.*";
+    PlayerBypassMovementRestrictions => Some(P::Player), "axiom.player.bypass_movement_restrictions";
+    PlayerSpeed => Some(P::Player), "axiom.player.speed";
+    PlayerTeleport => Some(P::Player), "axiom.player.teleport";
+    PlayerGamemode => Some(P::Player), "axiom.player.gamemode.*";
+    PlayerGamemodeSurvival => Some(P::PlayerGamemode), "axiom.player.gamemode.survival";
+    PlayerGamemodeCreative => Some(P::PlayerGamemode), "axiom.player.gamemode.creative";
+    PlayerGamemodeSpectator => Some(P::PlayerGamemode), "axiom.player.gamemode.spectator";
+    PlayerGamemodeAdventure => Some(P::PlayerGamemode), "axiom.player.gamemode.adventure";
+    PlayerHotbar => Some(P::Player), "axiom.player.hotbar";
+    PlayerSetNoPhysicalTrigger => Some(P::Player), "axiom.player.set_no_physical_trigger";
 
-    World,
-    WorldTime,
-    WorldProperty,
+    World => Some(P::Default), "axiom.world.*";
+    WorldTime => Some(P::World), "axiom.world.time";
+    WorldProperty => Some(P::World), "axiom.world.property";
 
-    Capability,
-    Bulldozer,
-    ReplaceMode,
-    ForcePlace,
-    NoUpdates,
-    Tinker,
-    InfiniteReach,
-    FastPlace,
-    AngelPlacement,
-    NoClip,
-    Phantom,
+    Capability => Some(P::Default), "axiom.capability.*";
+    Bulldozer => Some(P::Capability), "axiom.capability.bulldozer";
+    ReplaceMode => Some(P::Capability), "axiom.capability.replace_mode";
+    ForcePlace => Some(P::Capability), "axiom.capability.force_place";
+    NoUpdates => Some(P::Capability), "axiom.capability.no_updates";
+    Tinker => Some(P::Capability), "axiom.capability.tinker";
+    InfiniteReach => Some(P::Capability), "axiom.capability.infinite_reach";
+    FastPlace => Some(P::Capability), "axiom.capability.fast_place";
+    AngelPlacement => Some(P::Capability), "axiom.capability.angel_placement";
+    NoClip => Some(P::Capability), "axiom.capability.no_clip";
+    Phantom => Some(P::Capability), "axiom.capability.phantom";
 
-    Tool,
-    ToolMagicSelect,
-    ToolBoxSelect,
-    ToolFreehandSelect,
-    ToolLassoSelect,
-    ToolRuler,
-    ToolAnnotation,
-    ToolPainter,
-    ToolNoisePainter,
-    ToolBiomePainter,
-    ToolGradientPainter,
-    ToolScriptBrush,
-    ToolFreehandDraw,
-    ToolSculptDraw,
-    ToolRock,
-    ToolWeld,
-    ToolMelt,
-    ToolStamp,
-    ToolText,
-    ToolShape,
-    ToolPath,
-    ToolModelling,
-    ToolFloodfill,
-    ToolFluidball,
-    ToolElevation,
-    ToolSlope,
-    ToolSmooth,
-    ToolDistort,
-    ToolRoughen,
-    ToolShatter,
-    ToolExtrude,
-    ToolModify,
+    Tool => Some(P::Default), "axiom.tool.*";
+    ToolMagicSelect => Some(P::Tool), "axiom.tool.magic_select";
+    ToolBoxSelect => Some(P::Tool), "axiom.tool.box_select";
+    ToolFreehandSelect => Some(P::Tool), "axiom.tool.freehand_select";
+    ToolLassoSelect => Some(P::Tool), "axiom.tool.lasso_select";
+    ToolRuler => Some(P::Tool), "axiom.tool.ruler";
+    ToolAnnotation => Some(P::Tool), "axiom.tool.annotation";
+    ToolPainter => Some(P::Tool), "axiom.tool.painter";
+    ToolNoisePainter => Some(P::Tool), "axiom.tool.noise_painter";
+    ToolBiomePainter => Some(P::Tool), "axiom.tool.biome_painter";
+    ToolGradientPainter => Some(P::Tool), "axiom.tool.gradient_painter";
+    ToolScriptBrush => Some(P::Tool), "axiom.tool.script_brush";
+    ToolFreehandDraw => Some(P::Tool), "axiom.tool.freehand_draw";
+    ToolSculptDraw => Some(P::Tool), "axiom.tool.sculpt_draw";
+    ToolRock => Some(P::Tool), "axiom.tool.rock";
+    ToolWeld => Some(P::Tool), "axiom.tool.weld";
+    ToolMelt => Some(P::Tool), "axiom.tool.melt";
+    ToolStamp => Some(P::Tool), "axiom.tool.stamp";
+    ToolText => Some(P::Tool), "axiom.tool.text";
+    ToolShape => Some(P::Tool), "axiom.tool.shape";
+    ToolPath => Some(P::Tool), "axiom.tool.path";
+    ToolModelling => Some(P::Tool), "axiom.tool.modelling";
+    ToolFloodfill => Some(P::Tool), "axiom.tool.floodfill";
+    ToolFluidball => Some(P::Tool), "axiom.tool.fluidball";
+    ToolElevation => Some(P::Tool), "axiom.tool.elevation";
+    ToolSlope => Some(P::Tool), "axiom.tool.slope";
+    ToolSmooth => Some(P::Tool), "axiom.tool.smooth";
+    ToolDistort => Some(P::Tool), "axiom.tool.distort";
+    ToolRoughen => Some(P::Tool), "axiom.tool.roughen";
+    ToolShatter => Some(P::Tool), "axiom.tool.shatter";
+    ToolExtrude => Some(P::Tool), "axiom.tool.extrude";
+    ToolModify => Some(P::Tool), "axiom.tool.modify";
 
-    BuilderTool,
-    BuilderToolMove,
-    BuilderToolClone,
-    BuilderToolStack,
-    BuilderToolSmear,
-    BuilderToolExtrude,
-    BuilderToolErase,
-    BuilderToolSetupSymmetry,
+    BuilderTool => Some(P::Default), "axiom.builder_tool.*";
+    BuilderToolMove => Some(P::BuilderTool), "axiom.builder_tool.move";
+    BuilderToolClone => Some(P::BuilderTool), "axiom.builder_tool.clone";
+    BuilderToolStack => Some(P::BuilderTool), "axiom.builder_tool.stack";
+    BuilderToolSmear => Some(P::BuilderTool), "axiom.builder_tool.smear";
+    BuilderToolExtrude => Some(P::BuilderTool), "axiom.builder_tool.extrude";
+    BuilderToolErase => Some(P::BuilderTool), "axiom.builder_tool.erase";
+    BuilderToolSetupSymmetry => Some(P::BuilderTool), "axiom.builder_tool.setup_symmetry";
 }
 
 impl AxiomPermission {
-    pub const ALL_VARIANTS: &'static [Self] = &[
-        Self::All,
-        Self::Entity,
-        Self::EntitySpawn,
-        Self::EntityManipulate,
-        Self::EntityDelete,
-        Self::EntityRequestData,
-        Self::Blueprint,
-        Self::BlueprintUpload,
-        Self::BlueprintRequest,
-        Self::BlueprintManifest,
-        Self::Annotation,
-        Self::AnnotationCreate,
-        Self::AnnotationClearAll,
-        Self::BuildDangerous,
-        Self::BuildDangerousTick,
-        Self::Default,
-        Self::Use,
-        Self::AllowCopyingOtherPlots,
-        Self::CanImportBlocks,
-        Self::CanExportBlocks,
-        Self::Chunk,
-        Self::ChunkRequest,
-        Self::ChunkRequestBlockEntity,
-        Self::Build,
-        Self::BuildPlace,
-        Self::BuildSection,
-        Self::BuildNbt,
-        Self::Editor,
-        Self::EditorUse,
-        Self::EditorViews,
-        Self::Player,
-        Self::PlayerBypassMovementRestrictions,
-        Self::PlayerSpeed,
-        Self::PlayerTeleport,
-        Self::PlayerGamemode,
-        Self::PlayerGamemodeSurvival,
-        Self::PlayerGamemodeCreative,
-        Self::PlayerGamemodeSpectator,
-        Self::PlayerGamemodeAdventure,
-        Self::PlayerHotbar,
-        Self::PlayerSetNoPhysicalTrigger,
-        Self::World,
-        Self::WorldTime,
-        Self::WorldProperty,
-        Self::Capability,
-        Self::Bulldozer,
-        Self::ReplaceMode,
-        Self::ForcePlace,
-        Self::NoUpdates,
-        Self::Tinker,
-        Self::InfiniteReach,
-        Self::FastPlace,
-        Self::AngelPlacement,
-        Self::NoClip,
-        Self::Phantom,
-        Self::Tool,
-        Self::ToolMagicSelect,
-        Self::ToolBoxSelect,
-        Self::ToolFreehandSelect,
-        Self::ToolLassoSelect,
-        Self::ToolRuler,
-        Self::ToolAnnotation,
-        Self::ToolPainter,
-        Self::ToolNoisePainter,
-        Self::ToolBiomePainter,
-        Self::ToolGradientPainter,
-        Self::ToolScriptBrush,
-        Self::ToolFreehandDraw,
-        Self::ToolSculptDraw,
-        Self::ToolRock,
-        Self::ToolWeld,
-        Self::ToolMelt,
-        Self::ToolStamp,
-        Self::ToolText,
-        Self::ToolShape,
-        Self::ToolPath,
-        Self::ToolModelling,
-        Self::ToolFloodfill,
-        Self::ToolFluidball,
-        Self::ToolElevation,
-        Self::ToolSlope,
-        Self::ToolSmooth,
-        Self::ToolDistort,
-        Self::ToolRoughen,
-        Self::ToolShatter,
-        Self::ToolExtrude,
-        Self::ToolModify,
-        Self::BuilderTool,
-        Self::BuilderToolMove,
-        Self::BuilderToolClone,
-        Self::BuilderToolStack,
-        Self::BuilderToolSmear,
-        Self::BuilderToolExtrude,
-        Self::BuilderToolErase,
-        Self::BuilderToolSetupSymmetry,
-    ];
-
-    pub const fn parent(self) -> Option<Self> {
-        use AxiomPermission::*;
-        match self {
-            All | Entity | Blueprint | Annotation | BuildDangerous | Default => None,
-            EntitySpawn | EntityManipulate | EntityDelete | EntityRequestData => Some(Entity),
-            BlueprintUpload | BlueprintRequest | BlueprintManifest => Some(Blueprint),
-            AnnotationCreate | AnnotationClearAll => Some(Annotation),
-            BuildDangerousTick => Some(BuildDangerous),
-            Use
-            | AllowCopyingOtherPlots
-            | CanImportBlocks
-            | CanExportBlocks
-            | Chunk
-            | Build
-            | Editor
-            | Player
-            | World
-            | Capability
-            | Tool
-            | BuilderTool => Some(Default),
-            ChunkRequest | ChunkRequestBlockEntity => Some(Chunk),
-            BuildPlace | BuildSection | BuildNbt => Some(Build),
-            EditorUse | EditorViews => Some(Editor),
-            PlayerBypassMovementRestrictions
-            | PlayerSpeed
-            | PlayerTeleport
-            | PlayerGamemode
-            | PlayerHotbar
-            | PlayerSetNoPhysicalTrigger => Some(Player),
-            PlayerGamemodeSurvival
-            | PlayerGamemodeCreative
-            | PlayerGamemodeSpectator
-            | PlayerGamemodeAdventure => Some(PlayerGamemode),
-            WorldTime | WorldProperty => Some(World),
-            Bulldozer | ReplaceMode | ForcePlace | NoUpdates | Tinker | InfiniteReach
-            | FastPlace | AngelPlacement | NoClip | Phantom => Some(Capability),
-            ToolMagicSelect | ToolBoxSelect | ToolFreehandSelect | ToolLassoSelect | ToolRuler
-            | ToolAnnotation | ToolPainter | ToolNoisePainter | ToolBiomePainter
-            | ToolGradientPainter | ToolScriptBrush | ToolFreehandDraw | ToolSculptDraw
-            | ToolRock | ToolWeld | ToolMelt | ToolStamp | ToolText | ToolShape | ToolPath
-            | ToolModelling | ToolFloodfill | ToolFluidball | ToolElevation | ToolSlope
-            | ToolSmooth | ToolDistort | ToolRoughen | ToolShatter | ToolExtrude | ToolModify => {
-                Some(Tool)
-            }
-            BuilderToolMove
-            | BuilderToolClone
-            | BuilderToolStack
-            | BuilderToolSmear
-            | BuilderToolExtrude
-            | BuilderToolErase
-            | BuilderToolSetupSymmetry => Some(BuilderTool),
-        }
-    }
-
-    pub const fn node(self) -> &'static str {
-        use AxiomPermission::*;
-        match self {
-            All => "axiom.all",
-            Entity => "axiom.entity.*",
-            EntitySpawn => "axiom.entity.spawn",
-            EntityManipulate => "axiom.entity.manipulate",
-            EntityDelete => "axiom.entity.delete",
-            EntityRequestData => "axiom.entity.request_data",
-            Blueprint => "axiom.blueprint.*",
-            BlueprintUpload => "axiom.blueprint.upload",
-            BlueprintRequest => "axiom.blueprint.request",
-            BlueprintManifest => "axiom.blueprint.manifest",
-            Annotation => "axiom.annotation.*",
-            AnnotationCreate => "axiom.annotation.create",
-            AnnotationClearAll => "axiom.annotation.clear_all",
-            BuildDangerous => "axiom.build_dangerous.*",
-            BuildDangerousTick => "axiom.build_dangerous.tick",
-            Default => "axiom.default",
-            Use => "axiom.use",
-            AllowCopyingOtherPlots => "axiom.allow_copying_other_plots",
-            CanImportBlocks => "axiom.can_import_blocks",
-            CanExportBlocks => "axiom.can_export_blocks",
-            Chunk => "axiom.chunk.*",
-            ChunkRequest => "axiom.chunk.request",
-            ChunkRequestBlockEntity => "axiom.chunk.request_block_entity",
-            Build => "axiom.build.*",
-            BuildPlace => "axiom.build.place",
-            BuildSection => "axiom.build.section",
-            BuildNbt => "axiom.build.nbt",
-            Editor => "axiom.editor.*",
-            EditorUse => "axiom.editor.use",
-            EditorViews => "axiom.editor.views",
-            Player => "axiom.player.*",
-            PlayerBypassMovementRestrictions => "axiom.player.bypass_movement_restrictions",
-            PlayerSpeed => "axiom.player.speed",
-            PlayerTeleport => "axiom.player.teleport",
-            PlayerGamemode => "axiom.player.gamemode.*",
-            PlayerGamemodeSurvival => "axiom.player.gamemode.survival",
-            PlayerGamemodeCreative => "axiom.player.gamemode.creative",
-            PlayerGamemodeSpectator => "axiom.player.gamemode.spectator",
-            PlayerGamemodeAdventure => "axiom.player.gamemode.adventure",
-            PlayerHotbar => "axiom.player.hotbar",
-            PlayerSetNoPhysicalTrigger => "axiom.player.set_no_physical_trigger",
-            World => "axiom.world.*",
-            WorldTime => "axiom.world.time",
-            WorldProperty => "axiom.world.property",
-            Capability => "axiom.capability.*",
-            Bulldozer => "axiom.capability.bulldozer",
-            ReplaceMode => "axiom.capability.replace_mode",
-            ForcePlace => "axiom.capability.force_place",
-            NoUpdates => "axiom.capability.no_updates",
-            Tinker => "axiom.capability.tinker",
-            InfiniteReach => "axiom.capability.infinite_reach",
-            FastPlace => "axiom.capability.fast_place",
-            AngelPlacement => "axiom.capability.angel_placement",
-            NoClip => "axiom.capability.no_clip",
-            Phantom => "axiom.capability.phantom",
-            Tool => "axiom.tool.*",
-            ToolMagicSelect => "axiom.tool.magic_select",
-            ToolBoxSelect => "axiom.tool.box_select",
-            ToolFreehandSelect => "axiom.tool.freehand_select",
-            ToolLassoSelect => "axiom.tool.lasso_select",
-            ToolRuler => "axiom.tool.ruler",
-            ToolAnnotation => "axiom.tool.annotation",
-            ToolPainter => "axiom.tool.painter",
-            ToolNoisePainter => "axiom.tool.noise_painter",
-            ToolBiomePainter => "axiom.tool.biome_painter",
-            ToolGradientPainter => "axiom.tool.gradient_painter",
-            ToolScriptBrush => "axiom.tool.script_brush",
-            ToolFreehandDraw => "axiom.tool.freehand_draw",
-            ToolSculptDraw => "axiom.tool.sculpt_draw",
-            ToolRock => "axiom.tool.rock",
-            ToolWeld => "axiom.tool.weld",
-            ToolMelt => "axiom.tool.melt",
-            ToolStamp => "axiom.tool.stamp",
-            ToolText => "axiom.tool.text",
-            ToolShape => "axiom.tool.shape",
-            ToolPath => "axiom.tool.path",
-            ToolModelling => "axiom.tool.modelling",
-            ToolFloodfill => "axiom.tool.floodfill",
-            ToolFluidball => "axiom.tool.fluidball",
-            ToolElevation => "axiom.tool.elevation",
-            ToolSlope => "axiom.tool.slope",
-            ToolSmooth => "axiom.tool.smooth",
-            ToolDistort => "axiom.tool.distort",
-            ToolRoughen => "axiom.tool.roughen",
-            ToolShatter => "axiom.tool.shatter",
-            ToolExtrude => "axiom.tool.extrude",
-            ToolModify => "axiom.tool.modify",
-            BuilderTool => "axiom.builder_tool.*",
-            BuilderToolMove => "axiom.builder_tool.move",
-            BuilderToolClone => "axiom.builder_tool.clone",
-            BuilderToolStack => "axiom.builder_tool.stack",
-            BuilderToolSmear => "axiom.builder_tool.smear",
-            BuilderToolExtrude => "axiom.builder_tool.extrude",
-            BuilderToolErase => "axiom.builder_tool.erase",
-            BuilderToolSetupSymmetry => "axiom.builder_tool.setup_symmetry",
-        }
-    }
-
     /// Pumpkin plugin-namespaced permission node (`"axiom-pumpkin-plugin:<node>"`), required by
     /// Pumpkin's `Context::register_permission`.
     pub fn pumpkin_node(self) -> String {
@@ -386,6 +158,8 @@ impl AxiomPermission {
     }
 
     /// Whether `self` is covered by `axiom.default`.
+    ///
+    /// Time complexity: O(d) in permission tree depth `d <= 4`.
     pub const fn is_under_default(self) -> bool {
         let mut cur = Some(self);
         while let Some(p) = cur {
@@ -447,28 +221,19 @@ pub fn build_restriction_snapshot(
     let has_all = evaluate_permission(AxiomPermission::All, explicit, is_op);
     if has_all {
         allowed.push(AxiomPermission::All.wire_name().to_owned());
-        for &perm in AxiomPermission::ALL_VARIANTS {
-            if perm == AxiomPermission::All {
-                continue;
-            }
-            if !evaluate_permission(perm, explicit, is_op) {
-                denied.push(perm.wire_name().to_owned());
-            }
+    }
+    for &perm in AxiomPermission::ALL_VARIANTS {
+        if perm == AxiomPermission::All {
+            continue;
         }
-    } else {
-        for &perm in AxiomPermission::ALL_VARIANTS {
-            if perm == AxiomPermission::All {
-                continue;
-            }
-            let effective = evaluate_permission(perm, explicit, is_op);
-            let parent_effective = perm
-                .parent()
-                .is_some_and(|parent| evaluate_permission(parent, explicit, is_op));
-            if effective && !parent_effective {
-                allowed.push(perm.wire_name().to_owned());
-            } else if !effective && parent_effective {
-                denied.push(perm.wire_name().to_owned());
-            }
+        let effective = evaluate_permission(perm, explicit, is_op);
+        let parent_effective = perm.parent().map_or(has_all, |parent| {
+            evaluate_permission(parent, explicit, is_op)
+        });
+        if effective && !parent_effective {
+            allowed.push(perm.wire_name().to_owned());
+        } else if !effective && parent_effective {
+            denied.push(perm.wire_name().to_owned());
         }
     }
 

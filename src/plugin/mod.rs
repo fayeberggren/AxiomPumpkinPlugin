@@ -3,6 +3,7 @@ pub mod entities;
 pub mod handlers;
 pub mod state;
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -62,7 +63,7 @@ impl EventHandler<PlayerLeaveEvent> for PlayerLeaveHandler {
             return;
         };
         let uuid = wit_to_uuid(ev.player.get_id());
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.sessions.remove(&uuid);
     }
 }
@@ -77,16 +78,15 @@ impl EventHandler<PlayerChangedWorldEvent> for PlayerChangedWorldHandler {
             return;
         };
         let uuid = wit_to_uuid(ev.player.get_id());
+        let world_name = ev.to_world.get_name();
         let (active, world_props_enabled, annotations_enabled, sync_bytes) = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let active = st.sessions.get(&uuid).is_some_and(|s| s.active);
-            let world_props = st.config.raw.world_properties;
-            let ann = st.config.raw.allow_annotations;
+            let world_allowed = st.config.is_world_allowed(&world_name);
+            let world_props = st.config.raw.world_properties && world_allowed;
+            let ann = st.config.raw.allow_annotations && world_allowed;
             let sync = if active && ann {
-                Some(
-                    st.get_or_load_annotations(&ev.to_world.get_name())
-                        .encode_full_sync(),
-                )
+                Some(st.get_or_load_annotations(&world_name).encode_full_sync())
             } else {
                 None
             };
@@ -114,7 +114,7 @@ impl CommandHandler for AxiomDebugCommand {
         _args: ConsumedArgs,
     ) -> std::result::Result<i32, CommandError> {
         let summary = {
-            let st = self.state.lock().unwrap();
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let active_count = st.sessions.values().filter(|s| s.active).count();
             let total_sessions = st.sessions.len();
             format!(
@@ -135,32 +135,19 @@ impl CommandHandler for AxiomDebugCommand {
 /// Registers every Axiom permission node in Pumpkin's permission registry under the required
 /// `axiom-pumpkin-plugin:` plugin namespace.
 ///
-/// Time complexity: O(P) in the number of Axiom permission nodes `P` (96).
+/// Time complexity: O(P^2) in the number of Axiom permission nodes `P` (96).
 fn register_all_permissions(context: &Context) {
-    let default_children: Vec<PermissionChild> = AxiomPermission::ALL_VARIANTS
-        .iter()
-        .filter(|&&p| p != AxiomPermission::Default && p.is_under_default())
-        .map(|&p| PermissionChild {
-            node: p.pumpkin_node(),
-            value: true,
-        })
-        .collect();
-
-    let all_children: Vec<PermissionChild> = AxiomPermission::ALL_VARIANTS
-        .iter()
-        .filter(|&&p| p != AxiomPermission::All)
-        .map(|&p| PermissionChild {
-            node: p.pumpkin_node(),
-            value: true,
-        })
-        .collect();
-
     for &perm in AxiomPermission::ALL_VARIANTS {
-        let children = match perm {
-            AxiomPermission::All => all_children.clone(),
-            AxiomPermission::Default => default_children.clone(),
-            _ => Vec::new(),
-        };
+        let children: Vec<PermissionChild> = AxiomPermission::ALL_VARIANTS
+            .iter()
+            .filter(|&&child| {
+                child != perm && (perm == AxiomPermission::All || child.parent() == Some(perm))
+            })
+            .map(|&child| PermissionChild {
+                node: child.pumpkin_node(),
+                value: true,
+            })
+            .collect();
         let node = perm.pumpkin_node();
         if let Err(err) = context.register_permission(&Permission {
             node: node.clone(),
@@ -203,7 +190,7 @@ async fn tick_rate_limits(state: &Arc<Mutex<PluginState>>, server: &Server) {
 
     let mut updates: Vec<(pumpkin_plugin_api::Player, i32, i32)> = Vec::new();
     {
-        let mut st = state.lock().unwrap();
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
         for player in players {
             let uuid = wit_to_uuid(player.get_id());
             if let Some(session) = st.sessions.get_mut(&uuid)
@@ -231,12 +218,12 @@ async fn tick_rate_limits(state: &Arc<Mutex<PluginState>>, server: &Server) {
 /// Time complexity: O(N * P) in online players `N` and Axiom permission count `P`.
 async fn tick_handshakes_and_restrictions(state: &Arc<Mutex<PluginState>>, server: &Server) {
     let players = server.get_all_players();
-    if players.is_empty() {
-        return;
-    }
+    let online_uuids: HashSet<crate::protocol::Uuid> =
+        players.iter().map(|p| wit_to_uuid(p.get_id())).collect();
 
     let (rate_limit, infinite_reach) = {
-        let st = state.lock().unwrap();
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        st.sessions.retain(|id, _| online_uuids.contains(id));
         (
             st.config.effective_rate_limit(),
             st.config.raw.infinite_reach_limit,
@@ -249,6 +236,26 @@ async fn tick_handshakes_and_restrictions(state: &Arc<Mutex<PluginState>>, serve
         }
         let uuid = wit_to_uuid(player.get_id());
         let has_use = player_has_axiom_perm(&player, AxiomPermission::Use).await;
+        let is_active = {
+            let st = state.lock().unwrap_or_else(|e| e.into_inner());
+            st.sessions.get(&uuid).is_some_and(|s| s.active)
+        };
+        let snapshot = if is_active && has_use {
+            Some(compute_player_restrictions(&player, infinite_reach).await)
+        } else {
+            None
+        };
+
+        // Re-check player presence after `.await` so disconnected players do not leak sessions.
+        let still_online = server
+            .get_all_players()
+            .iter()
+            .any(|p| wit_to_uuid(p.get_id()) == uuid);
+        if !still_online {
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            st.sessions.remove(&uuid);
+            continue;
+        }
 
         enum Action {
             None,
@@ -259,7 +266,7 @@ async fn tick_handshakes_and_restrictions(state: &Arc<Mutex<PluginState>>, serve
         }
 
         let action = {
-            let mut st = state.lock().unwrap();
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
             let session = st
                 .sessions
                 .entry(uuid)
@@ -272,14 +279,13 @@ async fn tick_handshakes_and_restrictions(state: &Arc<Mutex<PluginState>>, serve
                     session.last_restrictions = None;
                     session.tunnel.reset();
                     Action::SendDisable
+                } else if let Some(snapshot) = snapshot
+                    && session.last_restrictions.as_ref() != Some(&snapshot)
+                {
+                    session.last_restrictions = Some(snapshot.clone());
+                    Action::SendRestrictions(snapshot)
                 } else {
-                    let snapshot = compute_player_restrictions(&player, infinite_reach);
-                    if session.last_restrictions.as_ref() != Some(&snapshot) {
-                        session.last_restrictions = Some(snapshot.clone());
-                        Action::SendRestrictions(snapshot)
-                    } else {
-                        Action::None
-                    }
+                    Action::None
                 }
             } else if has_use {
                 if !session.handshake_rejected && session.pending_handshake_id.is_none() {
@@ -290,11 +296,14 @@ async fn tick_handshakes_and_restrictions(state: &Arc<Mutex<PluginState>>, serve
                 } else {
                     Action::None
                 }
-            } else if !session.sent_no_permission_goodbye {
-                session.sent_no_permission_goodbye = true;
-                Action::SendNoPermGoodbye
             } else {
-                Action::None
+                session.pending_handshake_id = None;
+                if !session.sent_no_permission_goodbye {
+                    session.sent_no_permission_goodbye = true;
+                    Action::SendNoPermGoodbye
+                } else {
+                    Action::None
+                }
             }
         };
 
@@ -395,7 +404,7 @@ impl Plugin for AxiomPlugin {
         });
 
         {
-            let mut tasks = self.tasks.lock().unwrap();
+            let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
             tasks.push(t1);
             tasks.push(t2);
         }
@@ -409,7 +418,7 @@ impl Plugin for AxiomPlugin {
 
     async fn on_unload(&self, _context: Context) -> Result<()> {
         let ids: Vec<u32> = {
-            let mut tasks = self.tasks.lock().unwrap();
+            let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *tasks)
         };
         for id in ids {

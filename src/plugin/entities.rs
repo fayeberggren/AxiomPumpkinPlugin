@@ -1,187 +1,214 @@
 use pumpkin_plugin_api::{
     BillboardMode, BlockDisplayEntity, DisplayEntity, DisplayTransformation, Entity, EntityType,
     InteractionEntity, ItemDisplayEntity, ItemDisplayMode, Quaternionf, TextAlignment,
-    TextComponent, TextDisplayEntity, Vector3f, host::world::resolve_block_state,
+    TextComponent, TextDisplayEntity, Vector3f,
 };
 
+use crate::plugin::state::resolve_block_state_any;
 use crate::protocol::nbt::{NbtCompound, NbtTag};
+
+/// Strictly sorted table of all 162 non-player Pumpkin [`EntityType`] variants and their
+/// bare Minecraft registry keys.
+const ENTITY_TYPES: [(&str, EntityType); 162] = [
+    ("acacia_boat", EntityType::AcaciaBoat),
+    ("acacia_chest_boat", EntityType::AcaciaChestBoat),
+    ("allay", EntityType::Allay),
+    ("area_effect_cloud", EntityType::AreaEffectCloud),
+    ("armadillo", EntityType::Armadillo),
+    ("armor_stand", EntityType::ArmorStand),
+    ("arrow", EntityType::Arrow),
+    ("axolotl", EntityType::Axolotl),
+    ("bamboo_chest_raft", EntityType::BambooChestRaft),
+    ("bamboo_raft", EntityType::BambooRaft),
+    ("bat", EntityType::Bat),
+    ("bee", EntityType::Bee),
+    ("birch_boat", EntityType::BirchBoat),
+    ("birch_chest_boat", EntityType::BirchChestBoat),
+    ("blaze", EntityType::Blaze),
+    ("block_display", EntityType::BlockDisplay),
+    ("bogged", EntityType::Bogged),
+    ("breeze", EntityType::Breeze),
+    ("breeze_wind_charge", EntityType::BreezeWindCharge),
+    ("camel", EntityType::Camel),
+    ("camel_husk", EntityType::CamelHusk),
+    ("cat", EntityType::Cat),
+    ("cave_spider", EntityType::CaveSpider),
+    ("cherry_boat", EntityType::CherryBoat),
+    ("cherry_chest_boat", EntityType::CherryChestBoat),
+    ("chest_minecart", EntityType::ChestMinecart),
+    ("chicken", EntityType::Chicken),
+    ("cod", EntityType::Cod),
+    ("command_block_minecart", EntityType::CommandBlockMinecart),
+    ("copper_golem", EntityType::CopperGolem),
+    ("cow", EntityType::Cow),
+    ("creaking", EntityType::Creaking),
+    ("creeper", EntityType::Creeper),
+    ("cushion", EntityType::Cushion),
+    ("dark_oak_boat", EntityType::DarkOakBoat),
+    ("dark_oak_chest_boat", EntityType::DarkOakChestBoat),
+    ("dolphin", EntityType::Dolphin),
+    ("donkey", EntityType::Donkey),
+    ("dragon_fireball", EntityType::DragonFireball),
+    ("drowned", EntityType::Drowned),
+    ("egg", EntityType::Egg),
+    ("elder_guardian", EntityType::ElderGuardian),
+    ("end_crystal", EntityType::EndCrystal),
+    ("ender_dragon", EntityType::EnderDragon),
+    ("ender_pearl", EntityType::EnderPearl),
+    ("enderman", EntityType::Enderman),
+    ("endermite", EntityType::Endermite),
+    ("evoker", EntityType::Evoker),
+    ("evoker_fangs", EntityType::EvokerFangs),
+    ("experience_bottle", EntityType::ExperienceBottle),
+    ("experience_orb", EntityType::ExperienceOrb),
+    ("eye_of_ender", EntityType::EyeOfEnder),
+    ("falling_block", EntityType::FallingBlock),
+    ("fireball", EntityType::Fireball),
+    ("firework_rocket", EntityType::FireworkRocket),
+    ("fishing_bobber", EntityType::FishingBobber),
+    ("fox", EntityType::Fox),
+    ("frog", EntityType::Frog),
+    ("frostbite", EntityType::Frostbite),
+    ("furnace_minecart", EntityType::FurnaceMinecart),
+    ("ghast", EntityType::Ghast),
+    ("giant", EntityType::Giant),
+    ("glow_item_frame", EntityType::GlowItemFrame),
+    ("glow_squid", EntityType::GlowSquid),
+    ("goat", EntityType::Goat),
+    ("guardian", EntityType::Guardian),
+    ("happy_ghast", EntityType::HappyGhast),
+    ("hoglin", EntityType::Hoglin),
+    ("hopper_minecart", EntityType::HopperMinecart),
+    ("horse", EntityType::Horse),
+    ("husk", EntityType::Husk),
+    ("ice_ball", EntityType::IceBall),
+    ("illusioner", EntityType::Illusioner),
+    ("interaction", EntityType::Interaction),
+    ("iron_golem", EntityType::IronGolem),
+    ("item", EntityType::Item),
+    ("item_display", EntityType::ItemDisplay),
+    ("item_frame", EntityType::ItemFrame),
+    ("jungle_boat", EntityType::JungleBoat),
+    ("jungle_chest_boat", EntityType::JungleChestBoat),
+    ("leash_knot", EntityType::LeashKnot),
+    ("lightning_bolt", EntityType::LightningBolt),
+    ("lingering_potion", EntityType::LingeringPotion),
+    ("llama", EntityType::Llama),
+    ("llama_spit", EntityType::LlamaSpit),
+    ("magma_cube", EntityType::MagmaCube),
+    ("mangrove_boat", EntityType::MangroveBoat),
+    ("mangrove_chest_boat", EntityType::MangroveChestBoat),
+    ("mannequin", EntityType::Mannequin),
+    ("marker", EntityType::Marker),
+    ("minecart", EntityType::Minecart),
+    ("mooshroom", EntityType::Mooshroom),
+    ("mule", EntityType::Mule),
+    ("nautilus", EntityType::Nautilus),
+    ("oak_boat", EntityType::OakBoat),
+    ("oak_chest_boat", EntityType::OakChestBoat),
+    ("ocelot", EntityType::Ocelot),
+    ("ominous_item_spawner", EntityType::OminousItemSpawner),
+    ("painting", EntityType::Painting),
+    ("pale_oak_boat", EntityType::PaleOakBoat),
+    ("pale_oak_chest_boat", EntityType::PaleOakChestBoat),
+    ("panda", EntityType::Panda),
+    ("parched", EntityType::Parched),
+    ("parrot", EntityType::Parrot),
+    ("phantom", EntityType::Phantom),
+    ("pig", EntityType::Pig),
+    ("piglin", EntityType::Piglin),
+    ("piglin_brute", EntityType::PiglinBrute),
+    ("pillager", EntityType::Pillager),
+    ("polar_bear", EntityType::PolarBear),
+    ("poplar_boat", EntityType::PoplarBoat),
+    ("poplar_chest_boat", EntityType::PoplarChestBoat),
+    ("pufferfish", EntityType::Pufferfish),
+    ("rabbit", EntityType::Rabbit),
+    ("ravager", EntityType::Ravager),
+    ("salmon", EntityType::Salmon),
+    ("sheep", EntityType::Sheep),
+    ("shulker", EntityType::Shulker),
+    ("shulker_bullet", EntityType::ShulkerBullet),
+    ("silverfish", EntityType::Silverfish),
+    ("skeleton", EntityType::Skeleton),
+    ("skeleton_horse", EntityType::SkeletonHorse),
+    ("slime", EntityType::Slime),
+    ("small_fireball", EntityType::SmallFireball),
+    ("sniffer", EntityType::Sniffer),
+    ("snow_golem", EntityType::SnowGolem),
+    ("snowball", EntityType::Snowball),
+    ("spawner_minecart", EntityType::SpawnerMinecart),
+    ("spectral_arrow", EntityType::SpectralArrow),
+    ("spider", EntityType::Spider),
+    ("splash_potion", EntityType::SplashPotion),
+    ("spruce_boat", EntityType::SpruceBoat),
+    ("spruce_chest_boat", EntityType::SpruceChestBoat),
+    ("squid", EntityType::Squid),
+    ("stray", EntityType::Stray),
+    ("strider", EntityType::Strider),
+    ("sulfur_cube", EntityType::SulfurCube),
+    ("tadpole", EntityType::Tadpole),
+    ("text_display", EntityType::TextDisplay),
+    ("tnt", EntityType::Tnt),
+    ("tnt_minecart", EntityType::TntMinecart),
+    ("trader_llama", EntityType::TraderLlama),
+    ("trident", EntityType::Trident),
+    ("tropical_fish", EntityType::TropicalFish),
+    ("turtle", EntityType::Turtle),
+    ("vex", EntityType::Vex),
+    ("villager", EntityType::Villager),
+    ("vindicator", EntityType::Vindicator),
+    ("wandering_trader", EntityType::WanderingTrader),
+    ("warden", EntityType::Warden),
+    ("wind_charge", EntityType::WindCharge),
+    ("witch", EntityType::Witch),
+    ("wither", EntityType::Wither),
+    ("wither_skeleton", EntityType::WitherSkeleton),
+    ("wither_skull", EntityType::WitherSkull),
+    ("wolf", EntityType::Wolf),
+    ("zoglin", EntityType::Zoglin),
+    ("zombie", EntityType::Zombie),
+    ("zombie_horse", EntityType::ZombieHorse),
+    ("zombie_nautilus", EntityType::ZombieNautilus),
+    ("zombie_villager", EntityType::ZombieVillager),
+    ("zombified_piglin", EntityType::ZombifiedPiglin),
+];
 
 /// Parses a Minecraft entity identifier (`"minecraft:block_display"` or `"block_display"`) into a
 /// Pumpkin [`EntityType`].
 ///
-/// Time complexity: O(1).
+/// Time complexity: O(log E) via binary search over `ENTITY_TYPES` (`E = 162`).
 pub fn parse_entity_type(id: &str) -> Option<EntityType> {
     let key = id.strip_prefix("minecraft:").unwrap_or(id);
-    Some(match key {
-        "acacia_boat" => EntityType::AcaciaBoat,
-        "acacia_chest_boat" => EntityType::AcaciaChestBoat,
-        "allay" => EntityType::Allay,
-        "area_effect_cloud" => EntityType::AreaEffectCloud,
-        "armadillo" => EntityType::Armadillo,
-        "armor_stand" => EntityType::ArmorStand,
-        "arrow" => EntityType::Arrow,
-        "axolotl" => EntityType::Axolotl,
-        "bamboo_chest_raft" => EntityType::BambooChestRaft,
-        "bamboo_raft" => EntityType::BambooRaft,
-        "bat" => EntityType::Bat,
-        "bee" => EntityType::Bee,
-        "birch_boat" => EntityType::BirchBoat,
-        "birch_chest_boat" => EntityType::BirchChestBoat,
-        "blaze" => EntityType::Blaze,
-        "block_display" => EntityType::BlockDisplay,
-        "bogged" => EntityType::Bogged,
-        "breeze" => EntityType::Breeze,
-        "breeze_wind_charge" => EntityType::BreezeWindCharge,
-        "camel" => EntityType::Camel,
-        "camel_husk" => EntityType::CamelHusk,
-        "cat" => EntityType::Cat,
-        "cave_spider" => EntityType::CaveSpider,
-        "cherry_boat" => EntityType::CherryBoat,
-        "cherry_chest_boat" => EntityType::CherryChestBoat,
-        "chest_minecart" => EntityType::ChestMinecart,
-        "chicken" => EntityType::Chicken,
-        "cod" => EntityType::Cod,
-        "command_block_minecart" => EntityType::CommandBlockMinecart,
-        "copper_golem" => EntityType::CopperGolem,
-        "cow" => EntityType::Cow,
-        "creaking" => EntityType::Creaking,
-        "creeper" => EntityType::Creeper,
-        "cushion" => EntityType::Cushion,
-        "dark_oak_boat" => EntityType::DarkOakBoat,
-        "dark_oak_chest_boat" => EntityType::DarkOakChestBoat,
-        "dolphin" => EntityType::Dolphin,
-        "donkey" => EntityType::Donkey,
-        "dragon_fireball" => EntityType::DragonFireball,
-        "drowned" => EntityType::Drowned,
-        "egg" => EntityType::Egg,
-        "elder_guardian" => EntityType::ElderGuardian,
-        "end_crystal" => EntityType::EndCrystal,
-        "ender_dragon" => EntityType::EnderDragon,
-        "ender_pearl" => EntityType::EnderPearl,
-        "enderman" => EntityType::Enderman,
-        "endermite" => EntityType::Endermite,
-        "evoker" => EntityType::Evoker,
-        "evoker_fangs" => EntityType::EvokerFangs,
-        "experience_bottle" => EntityType::ExperienceBottle,
-        "experience_orb" => EntityType::ExperienceOrb,
-        "eye_of_ender" => EntityType::EyeOfEnder,
-        "falling_block" => EntityType::FallingBlock,
-        "fireball" => EntityType::Fireball,
-        "firework_rocket" => EntityType::FireworkRocket,
-        "fishing_bobber" => EntityType::FishingBobber,
-        "fox" => EntityType::Fox,
-        "frog" => EntityType::Frog,
-        "frostbite" => EntityType::Frostbite,
-        "furnace_minecart" => EntityType::FurnaceMinecart,
-        "ghast" => EntityType::Ghast,
-        "giant" => EntityType::Giant,
-        "glow_item_frame" => EntityType::GlowItemFrame,
-        "glow_squid" => EntityType::GlowSquid,
-        "goat" => EntityType::Goat,
-        "guardian" => EntityType::Guardian,
-        "happy_ghast" => EntityType::HappyGhast,
-        "hoglin" => EntityType::Hoglin,
-        "hopper_minecart" => EntityType::HopperMinecart,
-        "horse" => EntityType::Horse,
-        "husk" => EntityType::Husk,
-        "ice_ball" => EntityType::IceBall,
-        "illusioner" => EntityType::Illusioner,
-        "interaction" => EntityType::Interaction,
-        "iron_golem" => EntityType::IronGolem,
-        "item" => EntityType::Item,
-        "item_display" => EntityType::ItemDisplay,
-        "item_frame" => EntityType::ItemFrame,
-        "jungle_boat" => EntityType::JungleBoat,
-        "jungle_chest_boat" => EntityType::JungleChestBoat,
-        "leash_knot" => EntityType::LeashKnot,
-        "lightning_bolt" => EntityType::LightningBolt,
-        "lingering_potion" => EntityType::LingeringPotion,
-        "llama" => EntityType::Llama,
-        "llama_spit" => EntityType::LlamaSpit,
-        "magma_cube" => EntityType::MagmaCube,
-        "mangrove_boat" => EntityType::MangroveBoat,
-        "mangrove_chest_boat" => EntityType::MangroveChestBoat,
-        "mannequin" => EntityType::Mannequin,
-        "marker" => EntityType::Marker,
-        "minecart" => EntityType::Minecart,
-        "mooshroom" => EntityType::Mooshroom,
-        "mule" => EntityType::Mule,
-        "nautilus" => EntityType::Nautilus,
-        "oak_boat" => EntityType::OakBoat,
-        "oak_chest_boat" => EntityType::OakChestBoat,
-        "ocelot" => EntityType::Ocelot,
-        "ominous_item_spawner" => EntityType::OminousItemSpawner,
-        "painting" => EntityType::Painting,
-        "pale_oak_boat" => EntityType::PaleOakBoat,
-        "pale_oak_chest_boat" => EntityType::PaleOakChestBoat,
-        "panda" => EntityType::Panda,
-        "parched" => EntityType::Parched,
-        "parrot" => EntityType::Parrot,
-        "phantom" => EntityType::Phantom,
-        "pig" => EntityType::Pig,
-        "piglin" => EntityType::Piglin,
-        "piglin_brute" => EntityType::PiglinBrute,
-        "pillager" => EntityType::Pillager,
-        "polar_bear" => EntityType::PolarBear,
-        "poplar_boat" => EntityType::PoplarBoat,
-        "poplar_chest_boat" => EntityType::PoplarChestBoat,
-        "pufferfish" => EntityType::Pufferfish,
-        "rabbit" => EntityType::Rabbit,
-        "ravager" => EntityType::Ravager,
-        "salmon" => EntityType::Salmon,
-        "sheep" => EntityType::Sheep,
-        "shulker" => EntityType::Shulker,
-        "shulker_bullet" => EntityType::ShulkerBullet,
-        "silverfish" => EntityType::Silverfish,
-        "skeleton" => EntityType::Skeleton,
-        "skeleton_horse" => EntityType::SkeletonHorse,
-        "slime" => EntityType::Slime,
-        "small_fireball" => EntityType::SmallFireball,
-        "sniffer" => EntityType::Sniffer,
-        "snow_golem" => EntityType::SnowGolem,
-        "snowball" => EntityType::Snowball,
-        "spawner_minecart" => EntityType::SpawnerMinecart,
-        "spectral_arrow" => EntityType::SpectralArrow,
-        "spider" => EntityType::Spider,
-        "splash_potion" => EntityType::SplashPotion,
-        "spruce_boat" => EntityType::SpruceBoat,
-        "spruce_chest_boat" => EntityType::SpruceChestBoat,
-        "squid" => EntityType::Squid,
-        "stray" => EntityType::Stray,
-        "strider" => EntityType::Strider,
-        "sulfur_cube" => EntityType::SulfurCube,
-        "tadpole" => EntityType::Tadpole,
-        "text_display" => EntityType::TextDisplay,
-        "tnt" => EntityType::Tnt,
-        "tnt_minecart" => EntityType::TntMinecart,
-        "trader_llama" => EntityType::TraderLlama,
-        "trident" => EntityType::Trident,
-        "tropical_fish" => EntityType::TropicalFish,
-        "turtle" => EntityType::Turtle,
-        "vex" => EntityType::Vex,
-        "villager" => EntityType::Villager,
-        "vindicator" => EntityType::Vindicator,
-        "wandering_trader" => EntityType::WanderingTrader,
-        "warden" => EntityType::Warden,
-        "wind_charge" => EntityType::WindCharge,
-        "witch" => EntityType::Witch,
-        "wither" => EntityType::Wither,
-        "wither_skeleton" => EntityType::WitherSkeleton,
-        "wither_skull" => EntityType::WitherSkull,
-        "wolf" => EntityType::Wolf,
-        "zoglin" => EntityType::Zoglin,
-        "zombie" => EntityType::Zombie,
-        "zombie_horse" => EntityType::ZombieHorse,
-        "zombie_nautilus" => EntityType::ZombieNautilus,
-        "zombie_villager" => EntityType::ZombieVillager,
-        "zombified_piglin" => EntityType::ZombifiedPiglin,
-        _ => return None,
-    })
+    ENTITY_TYPES
+        .binary_search_by_key(&key, |&(name, _)| name)
+        .ok()
+        .map(|idx| ENTITY_TYPES[idx].1)
+}
+
+/// Returns the bare Minecraft registry key (`"block_display"`, `"player"`, …) for `et`.
+///
+/// Time complexity: O(E) in entity type count `E` (`E = 162`).
+pub fn entity_type_key(et: EntityType) -> &'static str {
+    if et == EntityType::Player {
+        return "player";
+    }
+    ENTITY_TYPES
+        .iter()
+        .find_map(|&(name, kind)| (kind == et).then_some(name))
+        .unwrap_or("unknown")
+}
+
+/// Converts a Pumpkin [`EntityType`] back to its `"minecraft:..."` identifier.
+///
+/// Time complexity: O(E) in entity type count `E` (`E = 162`).
+pub fn entity_type_to_id(et: EntityType) -> String {
+    format!("minecraft:{}", entity_type_key(et))
 }
 
 /// Applies supported entity and display-entity NBT fields to a Pumpkin [`Entity`].
 ///
-/// Pumpkin 0.3.0+26.4-26.70 does not expose raw entity NBT mutation in WIT; this bridges all
+/// Pumpkin 0.3.1+26.4.1-26.70 does not expose raw entity NBT mutation in WIT; this bridges all
 /// generic flags, tags, and display/interaction entity fields that WIT supports.
 ///
 /// Time complexity: O(k) in the number of NBT entries `k`.
@@ -229,18 +256,15 @@ pub fn apply_nbt_to_entity(entity: &Entity, nbt: &NbtCompound) {
         && let Some(bs) = nbt.get_compound("block_state")
         && let Some(name) = bs.get_str("Name")
     {
-        let mut props = Vec::new();
-        if let Some(prop_comp) = bs.get_compound("Properties") {
-            for (k, v) in prop_comp.iter() {
-                if let Some(s) = v.as_str() {
-                    props.push((k.to_owned(), s.to_owned()));
-                }
-            }
-        }
-        let bare = name.strip_prefix("minecraft:").unwrap_or(name);
-        if let Some(state_id) =
-            resolve_block_state(bare, &props).or_else(|| resolve_block_state(name, &props))
-        {
+        let props: Vec<(String, String)> = bs
+            .get_compound("Properties")
+            .map(|c| {
+                c.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.to_owned(), s.to_owned())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(state_id) = resolve_block_state_any(name, &props) {
             block_display.set_block_state_id(state_id);
         }
     }
@@ -267,18 +291,17 @@ pub fn apply_nbt_to_entity(entity: &Entity, nbt: &NbtCompound) {
             text_display.set_default_background(v);
         }
         if let Some(align) = nbt.get_str("alignment") {
-            let mode = match align {
+            text_display.set_alignment(match align {
                 "left" => TextAlignment::Left,
                 "right" => TextAlignment::Right,
                 _ => TextAlignment::Center,
-            };
-            text_display.set_alignment(mode);
+            });
         }
     }
     if let Some(item_display) = ItemDisplayEntity::from_entity(entity)
         && let Some(mode_str) = nbt.get_str("item_display")
     {
-        let mode = match mode_str {
+        item_display.set_item_display_mode(match mode_str {
             "thirdperson_lefthand" => ItemDisplayMode::ThirdpersonLefthand,
             "thirdperson_righthand" => ItemDisplayMode::ThirdpersonRighthand,
             "firstperson_lefthand" => ItemDisplayMode::FirstpersonLefthand,
@@ -288,14 +311,13 @@ pub fn apply_nbt_to_entity(entity: &Entity, nbt: &NbtCompound) {
             "ground" => ItemDisplayMode::Ground,
             "fixed" => ItemDisplayMode::Fixed,
             _ => ItemDisplayMode::None,
-        };
-        item_display.set_item_display_mode(mode);
+        });
     }
     if let Some(interaction) = InteractionEntity::from_entity(entity) {
-        if let Some(w) = nbt.get_f32("width") {
+        if let Some(w) = nbt.get_f32("width").filter(|v| v.is_finite()) {
             interaction.set_width(w);
         }
-        if let Some(h) = nbt.get_f32("height") {
+        if let Some(h) = nbt.get_f32("height").filter(|v| v.is_finite()) {
             interaction.set_height(h);
         }
         if let Some(r) = nbt.get_bool("response") {
@@ -307,17 +329,17 @@ pub fn apply_nbt_to_entity(entity: &Entity, nbt: &NbtCompound) {
 fn apply_display_nbt(display: &DisplayEntity, nbt: &NbtCompound) {
     if let Some(tx) = nbt.get_compound("transformation") {
         let mut current = display.get_transformation();
-        if let Some(t) = read_vec3f(tx, "translation") {
-            current.translation = t;
+        if let Some([x, y, z]) = read_f32_arr::<3>(tx, "translation") {
+            current.translation = Vector3f { x, y, z };
         }
-        if let Some(s) = read_vec3f(tx, "scale") {
-            current.scale = s;
+        if let Some([x, y, z]) = read_f32_arr::<3>(tx, "scale") {
+            current.scale = Vector3f { x, y, z };
         }
-        if let Some(q) = read_quatf(tx, "left_rotation") {
-            current.left_rotation = q;
+        if let Some([x, y, z, w]) = read_f32_arr::<4>(tx, "left_rotation") {
+            current.left_rotation = Quaternionf { x, y, z, w };
         }
-        if let Some(q) = read_quatf(tx, "right_rotation") {
-            current.right_rotation = q;
+        if let Some([x, y, z, w]) = read_f32_arr::<4>(tx, "right_rotation") {
+            current.right_rotation = Quaternionf { x, y, z, w };
         }
         display.set_transformation(current);
     }
@@ -331,27 +353,26 @@ fn apply_display_nbt(display: &DisplayEntity, nbt: &NbtCompound) {
         display.set_teleport_duration(v);
     }
     if let Some(bb) = nbt.get_str("billboard") {
-        let mode = match bb {
+        display.set_billboard(match bb {
             "vertical" => BillboardMode::Vertical,
             "horizontal" => BillboardMode::Horizontal,
             "center" => BillboardMode::Center,
             _ => BillboardMode::Fixed,
-        };
-        display.set_billboard(mode);
+        });
     }
-    if let Some(v) = nbt.get_f32("view_range") {
+    if let Some(v) = nbt.get_f32("view_range").filter(|v| v.is_finite()) {
         display.set_view_range(v);
     }
-    if let Some(v) = nbt.get_f32("shadow_radius") {
+    if let Some(v) = nbt.get_f32("shadow_radius").filter(|v| v.is_finite()) {
         display.set_shadow_radius(v);
     }
-    if let Some(v) = nbt.get_f32("shadow_strength") {
+    if let Some(v) = nbt.get_f32("shadow_strength").filter(|v| v.is_finite()) {
         display.set_shadow_strength(v);
     }
-    if let Some(v) = nbt.get_f32("width") {
+    if let Some(v) = nbt.get_f32("width").filter(|v| v.is_finite()) {
         display.set_display_width(v);
     }
-    if let Some(v) = nbt.get_f32("height") {
+    if let Some(v) = nbt.get_f32("height").filter(|v| v.is_finite()) {
         display.set_display_height(v);
     }
     if let Some(v) = nbt.get_i32("glow_color_override") {
@@ -364,49 +385,28 @@ fn apply_display_nbt(display: &DisplayEntity, nbt: &NbtCompound) {
     }
 }
 
-fn read_vec3f(c: &NbtCompound, key: &str) -> Option<Vector3f> {
+fn read_f32_arr<const N: usize>(c: &NbtCompound, key: &str) -> Option<[f32; N]> {
     let list = c.get_list(key)?;
-    if list.len() != 3 {
+    if list.len() != N {
         return None;
     }
-    Some(Vector3f {
-        x: list[0].as_f32()?,
-        y: list[1].as_f32()?,
-        z: list[2].as_f32()?,
-    })
-}
-
-fn read_quatf(c: &NbtCompound, key: &str) -> Option<Quaternionf> {
-    let list = c.get_list(key)?;
-    if list.len() != 4 {
-        return None;
-    }
-    Some(Quaternionf {
-        x: list[0].as_f32()?,
-        y: list[1].as_f32()?,
-        z: list[2].as_f32()?,
-        w: list[3].as_f32()?,
-    })
-}
-
-/// Converts a Pumpkin [`EntityType`] back to its `"minecraft:..."` identifier.
-///
-/// Time complexity: O(1).
-pub fn entity_type_to_id(et: EntityType) -> String {
-    let dbg = format!("{et:?}");
-    let mut snake = String::with_capacity(dbg.len() + 14);
-    snake.push_str("minecraft:");
-    for (idx, ch) in dbg.chars().enumerate() {
-        if ch.is_ascii_uppercase() {
-            if idx > 0 {
-                snake.push('_');
-            }
-            snake.push(ch.to_ascii_lowercase());
-        } else {
-            snake.push(ch);
+    let mut out = [0.0; N];
+    for (slot, tag) in out.iter_mut().zip(list) {
+        let v = tag.as_f32()?;
+        if !v.is_finite() {
+            return None;
         }
+        *slot = v;
     }
-    snake
+    Some(out)
+}
+
+fn f32_list(vals: &[f32]) -> NbtTag {
+    NbtTag::List(vals.iter().copied().map(NbtTag::Float).collect())
+}
+
+fn insert_bool(nbt: &mut NbtCompound, key: &str, value: bool) {
+    nbt.insert(key, NbtTag::Byte(i8::from(value)));
 }
 
 /// Synthesizes an [`NbtCompound`] snapshot of an [`Entity`] from Pumpkin's typed WIT getters so
@@ -428,22 +428,17 @@ pub fn synthesize_entity_nbt(entity: &Entity) -> NbtCompound {
     );
     nbt.insert(
         "Rotation",
-        NbtTag::List(vec![
-            NbtTag::Float(entity.get_yaw()),
-            NbtTag::Float(entity.get_pitch()),
-        ]),
+        f32_list(&[entity.get_yaw(), entity.get_pitch()]),
     );
-    nbt.insert(
-        "Invulnerable",
-        NbtTag::Byte(i8::from(entity.is_invulnerable())),
-    );
-    nbt.insert("Silent", NbtTag::Byte(i8::from(entity.is_silent())));
-    nbt.insert("NoGravity", NbtTag::Byte(i8::from(!entity.has_gravity())));
-    nbt.insert("Glowing", NbtTag::Byte(i8::from(entity.is_glowing())));
-    nbt.insert("Invisible", NbtTag::Byte(i8::from(entity.is_invisible())));
-    nbt.insert(
+    insert_bool(&mut nbt, "Invulnerable", entity.is_invulnerable());
+    insert_bool(&mut nbt, "Silent", entity.is_silent());
+    insert_bool(&mut nbt, "NoGravity", !entity.has_gravity());
+    insert_bool(&mut nbt, "Glowing", entity.is_glowing());
+    insert_bool(&mut nbt, "Invisible", entity.is_invisible());
+    insert_bool(
+        &mut nbt,
         "CustomNameVisible",
-        NbtTag::Byte(i8::from(entity.is_custom_name_visible())),
+        entity.is_custom_name_visible(),
     );
 
     let tags = entity.get_scoreboard_tags();
@@ -456,46 +451,16 @@ pub fn synthesize_entity_nbt(entity: &Entity) -> NbtCompound {
 
     if let Some(display) = DisplayEntity::from_entity(entity) {
         let DisplayTransformation {
-            translation,
-            scale,
-            left_rotation,
-            right_rotation,
+            translation: t,
+            scale: s,
+            left_rotation: lr,
+            right_rotation: rr,
         } = display.get_transformation();
         let mut tx = NbtCompound::new();
-        tx.insert(
-            "translation",
-            NbtTag::List(vec![
-                NbtTag::Float(translation.x),
-                NbtTag::Float(translation.y),
-                NbtTag::Float(translation.z),
-            ]),
-        );
-        tx.insert(
-            "scale",
-            NbtTag::List(vec![
-                NbtTag::Float(scale.x),
-                NbtTag::Float(scale.y),
-                NbtTag::Float(scale.z),
-            ]),
-        );
-        tx.insert(
-            "left_rotation",
-            NbtTag::List(vec![
-                NbtTag::Float(left_rotation.x),
-                NbtTag::Float(left_rotation.y),
-                NbtTag::Float(left_rotation.z),
-                NbtTag::Float(left_rotation.w),
-            ]),
-        );
-        tx.insert(
-            "right_rotation",
-            NbtTag::List(vec![
-                NbtTag::Float(right_rotation.x),
-                NbtTag::Float(right_rotation.y),
-                NbtTag::Float(right_rotation.z),
-                NbtTag::Float(right_rotation.w),
-            ]),
-        );
+        tx.insert("translation", f32_list(&[t.x, t.y, t.z]));
+        tx.insert("scale", f32_list(&[s.x, s.y, s.z]));
+        tx.insert("left_rotation", f32_list(&[lr.x, lr.y, lr.z, lr.w]));
+        tx.insert("right_rotation", f32_list(&[rr.x, rr.y, rr.z, rr.w]));
         nbt.insert("transformation", NbtTag::Compound(tx));
         nbt.insert(
             "interpolation_duration",
@@ -540,10 +505,7 @@ pub fn synthesize_entity_nbt(entity: &Entity) -> NbtCompound {
     if let Some(interaction) = InteractionEntity::from_entity(entity) {
         nbt.insert("width", NbtTag::Float(interaction.get_width()));
         nbt.insert("height", NbtTag::Float(interaction.get_height()));
-        nbt.insert(
-            "response",
-            NbtTag::Byte(i8::from(interaction.get_response())),
-        );
+        insert_bool(&mut nbt, "response", interaction.get_response());
     }
 
     nbt

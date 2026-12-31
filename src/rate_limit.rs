@@ -44,14 +44,17 @@ impl DispatchRateLimiter {
     /// Attempts to consume `sections` from the bucket. Returns `true` if allowed,
     /// or `false` if the player exceeded their rate limit.
     pub fn try_consume(&mut self, sections: usize) -> bool {
-        let cost = (sections as i64).saturating_mul(20);
+        let cost = i64::try_from(sections)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(20);
         // Allow small burst grace matching client latency (up to 1 second negative slack),
         // rejecting severe abuse.
-        let min_slack = -(self.rate_limit as i64) * 20;
-        if self.units - cost < min_slack {
+        let min_slack = -i64::from(self.rate_limit) * 20;
+        let next = self.units.saturating_sub(cost);
+        if next < min_slack {
             return false;
         }
-        self.units -= cost;
+        self.units = next;
         true
     }
 }
